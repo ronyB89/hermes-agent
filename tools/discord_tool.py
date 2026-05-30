@@ -588,24 +588,30 @@ def _create_thread(
     token: str, channel_id: str, name: str,
     message_id: Optional[str] = None,
     auto_archive_duration: int = 1440,
+    message: Optional[str] = None,
+    applied_tags: Optional[List[str]] = None,
     **_kwargs: Any,
 ) -> str:
-    """Create a thread in a channel."""
-    if message_id:
+    """Create a thread in a channel or forum post in a forum channel."""
+    channel = _discord_request("GET", f"/channels/{channel_id}", token)
+    is_forum = channel.get("type") == 15
+
+    if is_forum:
+        if not message:
+            raise DiscordAPIError(400, "Forum channels require a 'message' parameter for the initial post content.")
+        path = f"/channels/{channel_id}/threads"
+        body: Dict[str, Any] = {"name": name, "message": {"content": message}}
+        if applied_tags:
+            body["applied_tags"] = applied_tags
+    elif message_id:
         # Create thread from an existing message
         path = f"/channels/{channel_id}/messages/{message_id}/threads"
-        body: Dict[str, Any] = {
-            "name": name,
-            "auto_archive_duration": auto_archive_duration,
-        }
+        body = {"name": name, "auto_archive_duration": auto_archive_duration}
     else:
-        # Create a standalone thread
+        # Create a standalone thread in a text channel
         path = f"/channels/{channel_id}/threads"
-        body = {
-            "name": name,
-            "auto_archive_duration": auto_archive_duration,
-            "type": 11,  # PUBLIC_THREAD
-        }
+        body = {"name": name, "auto_archive_duration": auto_archive_duration, "type": 11}
+
     thread = _discord_request("POST", path, token, body=body)
     return json.dumps({
         "success": True,
@@ -670,7 +676,7 @@ _ACTION_MANIFEST: List[Tuple[str, str, str]] = [
     ("pin_message", "(channel_id, message_id)", "pin a message"),
     ("unpin_message", "(channel_id, message_id)", "unpin a message"),
     ("delete_message", "(channel_id, message_id)", "delete a message"),
-    ("create_thread", "(channel_id, name)", "create a public thread; optional message_id anchor"),
+    ("create_thread", "(channel_id, name)", "create a thread (text channel) or forum post (forum channel, requires message)"),
     ("add_role", "(guild_id, user_id, role_id)", "assign a role"),
     ("remove_role", "(guild_id, user_id, role_id)", "remove a role"),
 ]
@@ -870,7 +876,16 @@ def _build_schema(
         "auto_archive_duration": {
             "type": "integer",
             "enum": [60, 1440, 4320, 10080],
-            "description": "Thread archive duration in minutes (create_thread, default 1440).",
+            "description": "Thread archive duration in minutes (create_thread on text channels, default 1440).",
+        },
+        "message": {
+            "type": "string",
+            "description": "Initial post content (create_thread on forum channels, required).",
+        },
+        "applied_tags": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Tag snowflake IDs to apply to a new forum post (create_thread on forum channels, optional).",
         },
     }
 
@@ -999,6 +1014,8 @@ def _run_discord_action(
     before: str = "",
     after: str = "",
     auto_archive_duration: int = 1440,
+    message: str = "",
+    applied_tags: Optional[List[str]] = None,
 ) -> str:
     """Shared handler logic for both discord tools."""
     token = _get_bot_token()
@@ -1054,6 +1071,8 @@ def _run_discord_action(
             before=before,
             after=after,
             auto_archive_duration=auto_archive_duration,
+            message=message,
+            applied_tags=applied_tags,
         )
     except DiscordAPIError as e:
         logger.warning("Discord API error in %s action '%s': %s", tool_label, action, e)

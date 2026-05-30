@@ -484,12 +484,15 @@ class TestCreateThread:
     @patch("tools.discord_tool._discord_request")
     def test_create_standalone_thread(self, mock_req, monkeypatch):
         monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
-        mock_req.return_value = {"id": "800", "name": "New Thread"}
+        mock_req.side_effect = [
+            {"id": "11", "type": 0},  # GET /channels/11
+            {"id": "800", "name": "New Thread"},  # POST
+        ]
         result = json.loads(discord_core(action="create_thread", channel_id="11", name="New Thread"))
         assert result["success"] is True
         assert result["thread_id"] == "800"
-        # Verify the API call
-        mock_req.assert_called_once_with(
+        mock_req.assert_any_call("GET", "/channels/11", "test-token")
+        mock_req.assert_called_with(
             "POST", "/channels/11/threads", "test-token",
             body={"name": "New Thread", "auto_archive_duration": 1440, "type": 11},
         )
@@ -497,15 +500,60 @@ class TestCreateThread:
     @patch("tools.discord_tool._discord_request")
     def test_create_thread_from_message(self, mock_req, monkeypatch):
         monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
-        mock_req.return_value = {"id": "801", "name": "Discussion"}
+        mock_req.side_effect = [
+            {"id": "11", "type": 0},  # GET /channels/11
+            {"id": "801", "name": "Discussion"},  # POST
+        ]
         result = json.loads(discord_core(
             action="create_thread", channel_id="11", name="Discussion", message_id="1001",
         ))
         assert result["success"] is True
-        mock_req.assert_called_once_with(
+        mock_req.assert_called_with(
             "POST", "/channels/11/messages/1001/threads", "test-token",
             body={"name": "Discussion", "auto_archive_duration": 1440},
         )
+
+    @patch("tools.discord_tool._discord_request")
+    def test_create_forum_thread(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        mock_req.side_effect = [
+            {"id": "50", "type": 15},  # GET /channels/50  (forum)
+            {"id": "900", "name": "My Forum Post", "message": {"id": "901", "content": "Hello forum!"}},  # POST
+        ]
+        result = json.loads(discord_core(
+            action="create_thread", channel_id="50", name="My Forum Post", message="Hello forum!",
+        ))
+        assert result["success"] is True
+        assert result["thread_id"] == "900"
+        mock_req.assert_called_with(
+            "POST", "/channels/50/threads", "test-token",
+            body={"name": "My Forum Post", "message": {"content": "Hello forum!"}},
+        )
+
+    @patch("tools.discord_tool._discord_request")
+    def test_create_forum_thread_with_tags(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        mock_req.side_effect = [
+            {"id": "50", "type": 15},
+            {"id": "901", "name": "Tagged Post"},
+        ]
+        result = json.loads(discord_core(
+            action="create_thread", channel_id="50", name="Tagged Post",
+            message="Content here", applied_tags=["111", "222"],
+        ))
+        assert result["success"] is True
+        mock_req.assert_called_with(
+            "POST", "/channels/50/threads", "test-token",
+            body={"name": "Tagged Post", "message": {"content": "Content here"}, "applied_tags": ["111", "222"]},
+        )
+
+    @patch("tools.discord_tool._discord_request")
+    def test_create_forum_thread_missing_message_returns_error(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        mock_req.return_value = {"id": "50", "type": 15}
+        result = json.loads(discord_core(action="create_thread", channel_id="50", name="Oops"))
+        assert "error" in result
+        assert "message" in result["error"]
 
 
 # ---------------------------------------------------------------------------
