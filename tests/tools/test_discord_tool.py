@@ -19,6 +19,7 @@ from tools.discord_tool import (
     _enrich_403,
     _get_bot_token,
     _load_allowed_actions_config,
+    _make_handler,
     _reset_capability_cache,
     check_discord_tool_requirements,
     discord_admin_handler,
@@ -554,6 +555,32 @@ class TestCreateThread:
         result = json.loads(discord_core(action="create_thread", channel_id="50", name="Oops"))
         assert "error" in result
         assert "message" in result["error"]
+
+    @patch("tools.discord_tool._discord_request")
+    def test_registry_handler_forwards_forum_params(self, mock_req, monkeypatch):
+        """Regression: _HANDLER_DEFAULTS must include 'message'/'applied_tags'.
+
+        The registry handler filters args through _HANDLER_DEFAULTS; if a
+        param is missing there it is silently dropped before reaching
+        _create_thread, breaking forum posts even when the caller passes it.
+        """
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        mock_req.side_effect = [
+            {"id": "50", "type": 15},  # GET /channels/50  (forum)
+            {"id": "902", "name": "Via Registry"},  # POST
+        ]
+        handler = _make_handler(discord_core)
+        result = json.loads(handler({
+            "action": "create_thread", "channel_id": "50",
+            "name": "Via Registry", "message": "Hello forum!",
+            "applied_tags": ["111"],
+        }))
+        assert result["success"] is True
+        assert result["thread_id"] == "902"
+        mock_req.assert_called_with(
+            "POST", "/channels/50/threads", "test-token",
+            body={"name": "Via Registry", "message": {"content": "Hello forum!"}, "applied_tags": ["111"]},
+        )
 
 
 # ---------------------------------------------------------------------------
