@@ -13,7 +13,7 @@ import os
 import re
 from pathlib import Path
 from datetime import datetime
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass
 from typing import Dict, List, Optional, Any
 
 from hermes_cli.config import get_hermes_home
@@ -104,6 +104,7 @@ def _is_thread_not_found_delivery_error(result: Any) -> bool:
     return bool(error and "thread not found" in error.lower())
 
 
+
 def _send_result_error_kind(result: Any) -> Optional[str]:
     """Return the machine-readable error_kind from a SendResult/dict, if any."""
     if isinstance(result, dict):
@@ -136,6 +137,31 @@ def _classify_dead_from_error_text(error_text: Optional[str]) -> Optional[str]:
     if kind == "not_found" and not is_chat_level_not_found(error_text=error_text):
         return None
     return kind
+
+
+def _jsonable_send_result(result: Any) -> Any:
+    """Return a JSON-safe view of an adapter send result.
+
+    Adapters return ``SendResult`` dataclasses whose ``raw_response`` can hold
+    arbitrary platform objects; embedding one verbatim in an API payload makes
+    ``json.dumps`` raise (HTTP 500 *after* the message was already delivered —
+    the watchdog then retries and duplicates the delivery). ``raw_response``
+    is deliberately dropped: it is debug material, not API contract.
+    """
+    if is_dataclass(result) and not isinstance(result, type):
+        out: Dict[str, Any] = {
+            "success": getattr(result, "success", None),
+            "message_id": getattr(result, "message_id", None),
+            "error": getattr(result, "error", None),
+            "retryable": getattr(result, "retryable", False),
+        }
+        continuations = getattr(result, "continuation_message_ids", ()) or ()
+        if continuations:
+            out["continuation_message_ids"] = [str(c) for c in continuations]
+        return out
+    if isinstance(result, (dict, list, str, int, float, bool)) or result is None:
+        return result
+    return str(result)
 
 
 @dataclass
@@ -299,7 +325,7 @@ class DeliveryRouter:
                 
                 results[target.to_string()] = {
                     "success": True,
-                    "result": result
+                    "result": _jsonable_send_result(result)
                 }
             except Exception as e:
                 # A hard failure raises here. If the platform reported a

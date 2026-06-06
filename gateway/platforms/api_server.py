@@ -14,6 +14,8 @@ Exposes an HTTP server with endpoints:
 - GET  /api/sessions/{session_id}/messages — read session message history
 - POST /api/sessions/{session_id}/fork — branch a session using SessionDB lineage
 - POST /api/sessions/{session_id}/chat[/stream] — chat with a persisted session
+  (non-stream variant: optional ``deliver_to``/``deliver_skip`` body fields
+  route the final response to platform channels via the DeliveryRouter)
 - POST /v1/runs                    — start a run, returns run_id immediately (202)
 - GET  /v1/runs/{run_id}           — retrieve current run status
 - GET  /v1/runs/{run_id}/events    — SSE stream of structured lifecycle events
@@ -1137,6 +1139,135 @@ class APIServerAdapter(BasePlatformAdapter):
 
         return raw, None
 
+    _MAX_DELIVER_TARGETS = 5
+
+    def _parse_deliver_to(
+        self, body: Dict[str, Any]
+    ) -> tuple[Optional[List[str]], List[str], Optional["web.Response"]]:
+        """Validate the optional ``deliver_to``/``deliver_skip`` body fields.
+
+        ``deliver_to`` requests platform delivery of the final agent response
+        via the gateway's DeliveryRouter (e.g. ``"discord:<chat>:<thread>"``).
+        ``deliver_skip`` lists exact response strings (after trimming) that
+        suppress delivery — e.g. a ``[SILENT]`` sentinel agreed with the agent
+        in the system message.
+
+        Returns ``(targets, skip, None)`` on success (``targets`` is ``None``
+        when delivery was not requested), or ``(None, [], error_response)``.
+
+        Security: like X-Hermes-Session-Key, honouring caller-controlled
+        delivery targets requires API-key authentication so an
+        unauthenticated client on a local-only server can't post to
+        arbitrary platform channels.
+        """
+        raw = body.get("deliver_to")
+        if raw is None:
+            return None, [], None
+        if isinstance(raw, str):
+            raw = [raw]
+        if (
+            not isinstance(raw, list)
+            or not raw
+            or not all(isinstance(t, str) and t.strip() for t in raw)
+        ):
+            return None, [], web.json_response(
+                _openai_error(
+                    "deliver_to must be a non-empty string or list of non-empty strings",
+                    code="invalid_deliver_to",
+                ),
+                status=400,
+            )
+        if len(raw) > self._MAX_DELIVER_TARGETS:
+            return None, [], web.json_response(
+                _openai_error(
+                    f"deliver_to supports at most {self._MAX_DELIVER_TARGETS} targets",
+                    code="too_many_delivery_targets",
+                ),
+                status=400,
+            )
+        if not self._api_key:
+            return None, [], web.json_response(
+                _openai_error(
+                    "deliver_to requires API key authentication. "
+                    "Configure API_SERVER_KEY to enable platform delivery."
+                ),
+                status=403,
+            )
+        skip = body.get("deliver_skip") or []
+        if isinstance(skip, str):
+            skip = [skip]
+        if not isinstance(skip, list) or not all(isinstance(s, str) for s in skip):
+            return None, [], web.json_response(
+                _openai_error(
+                    "deliver_skip must be a string or list of strings",
+                    code="invalid_deliver_skip",
+                ),
+                status=400,
+            )
+        return [t.strip() for t in raw], [s.strip() for s in skip], None
+
+    async def _deliver_chat_response(
+        self,
+        targets: List[str],
+        content: str,
+        skip: List[str],
+        session_id: str,
+    ) -> Dict[str, Any]:
+        """Deliver a session-chat response to platform targets.
+
+        Routes through the live gateway's DeliveryRouter so the message is
+        sent by the same adapter path as cron output (adapter.send with
+        thread metadata).  Never raises: delivery problems are reported in
+        the returned dict so the chat completion itself still succeeds.
+        """
+        from gateway.delivery import DeliveryTarget
+
+        text = (content or "").strip()
+        if not text:
+            return {"skipped": "empty_response"}
+        if text in skip:
+            return {"skipped": "matched_deliver_skip"}
+
+        try:
+            from gateway.run import _gateway_runner_ref
+            runner = _gateway_runner_ref()
+        except Exception:
+            runner = None
+        router = getattr(runner, "delivery_router", None) if runner is not None else None
+        if router is None or not getattr(router, "adapters", None):
+            logger.warning(
+                "session_chat delivery unavailable: no live gateway runner/adapters (session=%s targets=%s)",
+                session_id, targets,
+            )
+            return {"error": "delivery router unavailable (gateway adapters not initialised)"}
+
+        parsed: List[DeliveryTarget] = []
+        results: Dict[str, Any] = {}
+        for raw_target in targets:
+            target = DeliveryTarget.parse(raw_target)
+            # DeliveryTarget.parse silently maps unknown platforms to LOCAL;
+            # surface that as an explicit per-target error instead.
+            if target.platform == Platform.LOCAL and raw_target.lower() != "local":
+                results[raw_target] = {
+                    "success": False,
+                    "error": f"unknown delivery platform in target: {raw_target!r}",
+                }
+                continue
+            parsed.append(target)
+        if parsed:
+            try:
+                results.update(await router.deliver(text, parsed))
+            except Exception as exc:  # defensive: deliver() already catches per-target
+                logger.error("session_chat delivery failed (session=%s): %s", session_id, exc)
+                return {"error": f"delivery failed: {exc}", "results": results}
+        delivered = sorted(t for t, r in results.items() if r.get("success"))
+        failed = sorted(t for t, r in results.items() if not r.get("success"))
+        logger.info(
+            "session_chat delivery: session=%s delivered=%s failed=%s",
+            session_id, delivered or "-", failed or "-",
+        )
+        return {"results": results}
+
     # ------------------------------------------------------------------
     # Session DB helper
     # ------------------------------------------------------------------
@@ -1894,6 +2025,10 @@ class APIServerAdapter(BasePlatformAdapter):
         system_prompt = body.get("system_message") or body.get("instructions")
         if system_prompt is not None and not isinstance(system_prompt, str):
             return web.json_response(_openai_error("system_message must be a string", code="invalid_system_message"), status=400)
+        # Validate optional platform delivery before burning an agent turn.
+        deliver_targets, deliver_skip, deliver_err = self._parse_deliver_to(body)
+        if deliver_err is not None:
+            return deliver_err
         history = self._conversation_history_for_session(session_id)
         result, usage = await self._run_agent(
             user_message=user_message,
@@ -1907,14 +2042,26 @@ class APIServerAdapter(BasePlatformAdapter):
         headers = {"X-Hermes-Session-Id": effective_session_id or session_id}
         if gateway_session_key:
             headers["X-Hermes-Session-Key"] = gateway_session_key
+        payload = {
+            "object": "hermes.session.chat.completion",
+            "session_id": effective_session_id or session_id,
+            "message": {"role": "assistant", "content": final_response},
+            "usage": usage,
+        }
+        if deliver_targets is not None:
+            payload["delivery"] = await self._deliver_chat_response(
+                deliver_targets,
+                final_response,
+                deliver_skip,
+                effective_session_id or session_id,
+            )
+        # default=str : ceinture+bretelles — un objet non sérialisable résiduel
+        # dans payload["delivery"] (cf. bug SendResult, corrigé à la source dans
+        # delivery._jsonable_send_result) ne doit plus transformer une livraison
+        # RÉUSSIE en HTTP 500 (que le client watchdog re-tente → doublons).
         return web.json_response(
-            {
-                "object": "hermes.session.chat.completion",
-                "session_id": effective_session_id or session_id,
-                "message": {"role": "assistant", "content": final_response},
-                "usage": usage,
-            },
-            headers=headers,
+            payload, headers=headers,
+            dumps=lambda obj: json.dumps(obj, default=str),
         )
 
     async def _handle_session_chat_stream(self, request: "web.Request") -> "web.StreamResponse":

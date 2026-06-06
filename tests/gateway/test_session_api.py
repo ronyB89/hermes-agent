@@ -438,3 +438,176 @@ async def test_session_header_rejected_without_api_key(adapter, session_db):
         assert resp.status == 403
         data = await resp.json()
         assert "X-Hermes-Session-Key requires API key" in data["error"]["message"]
+
+
+def _fake_runner_with_router():
+    """Build a fake live GatewayRunner exposing a mock DeliveryRouter."""
+    from types import SimpleNamespace
+
+    router = SimpleNamespace(
+        adapters={"discord": object()},
+        deliver=AsyncMock(return_value={
+            "discord:111:222": {"success": True, "result": {"message_id": "m1"}},
+        }),
+    )
+    return SimpleNamespace(delivery_router=router), router
+
+
+@pytest.mark.asyncio
+async def test_session_chat_deliver_to_routes_via_delivery_router(auth_adapter, session_db):
+    session_id = session_db.create_session("deliver-session", "api_server")
+    mock_run = AsyncMock(return_value=({"final_response": "🎺 réveil", "session_id": session_id}, {"total_tokens": 2}))
+    runner, router = _fake_runner_with_router()
+
+    app = _create_session_app(auth_adapter)
+    with patch.object(auth_adapter, "_run_agent", mock_run), \
+         patch("gateway.run._gateway_runner_ref", return_value=runner):
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                f"/api/sessions/{session_id}/chat",
+                json={"message": "wake", "deliver_to": ["discord:111:222"]},
+                headers={"Authorization": "Bearer sk-test"},
+            )
+            assert resp.status == 200, await resp.text()
+            payload = await resp.json()
+
+    assert payload["message"]["content"] == "🎺 réveil"
+    assert payload["delivery"]["results"]["discord:111:222"]["success"] is True
+    router.deliver.assert_awaited_once()
+    content_arg, targets_arg = router.deliver.call_args[0]
+    assert content_arg == "🎺 réveil"
+    assert len(targets_arg) == 1
+    assert targets_arg[0].platform.value == "discord"
+    assert targets_arg[0].chat_id == "111"
+    assert targets_arg[0].thread_id == "222"
+
+
+@pytest.mark.asyncio
+async def test_session_chat_delivery_sendresult_is_json_serializable(auth_adapter, session_db):
+    """Régression bug 2026-06-06 : un SendResult brut dans payload["delivery"]
+    faisait crasher json_response (HTTP 500 APRÈS livraison réussie → le client
+    watchdog re-tentait et dupliquait le message Discord).
+
+    Ici le VRAI DeliveryRouter.deliver tourne (pas un mock de deliver) avec un
+    adapter renvoyant un vrai SendResult dont raw_response est volontairement
+    non sérialisable — la réponse doit rester HTTP 200 et JSON-safe."""
+    from types import SimpleNamespace
+    from gateway.config import Platform
+    from gateway.delivery import DeliveryRouter
+    from gateway.platforms.base import SendResult
+
+    session_id = session_db.create_session("sendresult-session", "api_server")
+    mock_run = AsyncMock(return_value=({"final_response": "🎺 réveil", "session_id": session_id}, {"total_tokens": 2}))
+
+    class _NotJsonSerializable:
+        pass
+
+    discord_adapter = SimpleNamespace(
+        send=AsyncMock(return_value=SendResult(
+            success=True,
+            message_id="m42",
+            raw_response=_NotJsonSerializable(),
+        )),
+    )
+    router = DeliveryRouter(config=SimpleNamespace(), adapters={Platform.DISCORD: discord_adapter})
+    runner = SimpleNamespace(delivery_router=router)
+
+    app = _create_session_app(auth_adapter)
+    with patch.object(auth_adapter, "_run_agent", mock_run), \
+         patch("gateway.run._gateway_runner_ref", return_value=runner):
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                f"/api/sessions/{session_id}/chat",
+                json={"message": "wake", "deliver_to": ["discord:111:222"]},
+                headers={"Authorization": "Bearer sk-test"},
+            )
+            assert resp.status == 200, await resp.text()
+            payload = await resp.json()
+
+    entry = payload["delivery"]["results"]["discord:111:222"]
+    assert entry["success"] is True
+    assert entry["result"]["message_id"] == "m42"
+    assert "raw_response" not in entry["result"]
+    # Le payload complet doit être re-sérialisable strictement (sans default=str)
+    import json as _json
+    _json.dumps(payload)
+    discord_adapter.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_session_chat_deliver_skip_suppresses_delivery(auth_adapter, session_db):
+    session_id = session_db.create_session("silent-session", "api_server")
+    mock_run = AsyncMock(return_value=({"final_response": "[SILENT]", "session_id": session_id}, {"total_tokens": 1}))
+    runner, router = _fake_runner_with_router()
+
+    app = _create_session_app(auth_adapter)
+    with patch.object(auth_adapter, "_run_agent", mock_run), \
+         patch("gateway.run._gateway_runner_ref", return_value=runner):
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                f"/api/sessions/{session_id}/chat",
+                json={
+                    "message": "wake",
+                    "deliver_to": "discord:111:222",
+                    "deliver_skip": ["[SILENT]"],
+                },
+                headers={"Authorization": "Bearer sk-test"},
+            )
+            assert resp.status == 200
+            payload = await resp.json()
+
+    assert payload["delivery"] == {"skipped": "matched_deliver_skip"}
+    router.deliver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_session_chat_deliver_to_rejected_without_api_key(adapter, session_db):
+    session_id = session_db.create_session("nokey-session", "api_server")
+    app = _create_session_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.post(
+            f"/api/sessions/{session_id}/chat",
+            json={"message": "wake", "deliver_to": ["discord:111:222"]},
+        )
+        assert resp.status == 403
+        data = await resp.json()
+        assert "deliver_to requires API key" in data["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_session_chat_deliver_to_unknown_platform_reports_error(auth_adapter, session_db):
+    session_id = session_db.create_session("badplatform-session", "api_server")
+    mock_run = AsyncMock(return_value=({"final_response": "hello", "session_id": session_id}, {"total_tokens": 1}))
+    runner, router = _fake_runner_with_router()
+
+    app = _create_session_app(auth_adapter)
+    with patch.object(auth_adapter, "_run_agent", mock_run), \
+         patch("gateway.run._gateway_runner_ref", return_value=runner):
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                f"/api/sessions/{session_id}/chat",
+                json={"message": "wake", "deliver_to": ["smoke-signal:42"]},
+                headers={"Authorization": "Bearer sk-test"},
+            )
+            assert resp.status == 200
+            payload = await resp.json()
+
+    result = payload["delivery"]["results"]["smoke-signal:42"]
+    assert result["success"] is False
+    assert "unknown delivery platform" in result["error"]
+    router.deliver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_session_chat_deliver_to_invalid_shape_rejected(auth_adapter, session_db):
+    session_id = session_db.create_session("badshape-session", "api_server")
+    app = _create_session_app(auth_adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.post(
+            f"/api/sessions/{session_id}/chat",
+            json={"message": "wake", "deliver_to": [42]},
+            headers={"Authorization": "Bearer sk-test"},
+        )
+        assert resp.status == 400
+        data = await resp.json()
+        assert data["error"]["code"] == "invalid_deliver_to"

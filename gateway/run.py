@@ -40,6 +40,7 @@ import tempfile
 import threading
 import time
 import sqlite3
+import weakref
 from collections import OrderedDict
 from contextvars import copy_context
 from pathlib import Path
@@ -1774,11 +1775,26 @@ from gateway.restart import (
 )
 
 
+
 from gateway.whatsapp_identity import (
     canonical_whatsapp_identifier as _canonical_whatsapp_identifier,  # noqa: F401
     expand_whatsapp_aliases as _expand_whatsapp_auth_aliases,
     normalize_whatsapp_identifier as _normalize_whatsapp_identifier,
 )
+
+# Weak reference to the live GatewayRunner instance, set in
+# GatewayRunner.__init__.  Lets in-process callers that only have module
+# access (send_message_tool's live-adapter path, the api_server platform's
+# deliver_to support) reach runner.adapters / runner.delivery_router
+# without holding the runner alive past shutdown.
+_GATEWAY_RUNNER_WEAKREF: Optional["weakref.ReferenceType"] = None
+
+
+def _gateway_runner_ref() -> Optional["GatewayRunner"]:
+    """Return the live in-process GatewayRunner, or None if not running."""
+    if _GATEWAY_RUNNER_WEAKREF is None:
+        return None
+    return _GATEWAY_RUNNER_WEAKREF()
 
 
 logger = logging.getLogger(__name__)
@@ -2578,10 +2594,6 @@ def _drain_gateway_watch_events(completion_queue) -> "list[dict]":
 # Module-level weak reference to the active GatewayRunner instance.
 # Used by tools (e.g. send_message) that need to route through a live
 # adapter for plugin platforms.  Set in GatewayRunner.__init__().
-import weakref as _weakref
-_gateway_runner_ref: _weakref.ref = lambda: None
-
-
 def _normalize_empty_agent_response(
     agent_result: dict,
     response: str,
@@ -2820,7 +2832,6 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Populated by _start_secondary_profile_adapters().
         self._profile_adapters: Dict[str, Dict[Platform, BasePlatformAdapter]] = {}
         self._warn_if_docker_media_delivery_is_risky()
-        _gateway_runner_ref = _weakref.ref(self)
 
         # Load ephemeral config from config.yaml / env vars.
         # Both are injected at API-call time only and never persisted.
@@ -2854,6 +2865,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             ),
         )
         self.delivery_router = DeliveryRouter(self.config)
+        # Publish a weak reference so in-process callers (send_message_tool,
+        # api_server deliver_to) can reach adapters/delivery_router.
+        global _GATEWAY_RUNNER_WEAKREF
+        _GATEWAY_RUNNER_WEAKREF = weakref.ref(self)
         self._running = False
         self._gateway_loop: Optional[asyncio.AbstractEventLoop] = None
         self._shutdown_event = asyncio.Event()
