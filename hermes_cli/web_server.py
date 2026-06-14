@@ -270,6 +270,20 @@ app.include_router(_memory_oauth_router)
 _SESSION_TOKEN = os.environ.get("HERMES_DASHBOARD_SESSION_TOKEN") or secrets.token_urlsafe(32)
 _SESSION_HEADER_NAME = "X-Hermes-Session-Token"
 
+# Persistent shared secret so the H² dashboard (separate Express process)
+# can call the cron investigation validate endpoint server-to-server.
+# Strictly scoped to /api/cron/investigations + loopback clients — see
+# hermes_cli/cron_validate_secret.py.
+try:
+    from hermes_cli.cron_validate_secret import (
+        ensure_cron_validate_secret,
+        request_has_valid_cron_secret,
+    )
+    ensure_cron_validate_secret()
+except Exception:  # pragma: no cover — secret creation is best-effort
+    def request_has_valid_cron_secret(_request):  # type: ignore[misc]
+        return False
+
 # In-browser Chat tab (/chat, /api/pty, /api/ws, …).  Always enabled: the
 # desktop app and the dashboard's own Chat tab both drive the agent over the
 # `/api/ws` + `/api/pty` WebSockets, so the embedded-chat surface is an
@@ -591,6 +605,11 @@ async def _plugin_api_runtime_gate(request: Request, call_next):
 
 @app.middleware("http")
 async def _dashboard_auth_gate(request: Request, call_next):
+    # Server-to-server cron investigation validation (H² dashboard) carries
+    # a shared secret instead of a session cookie.  The check is strictly
+    # scoped (loopback + /api/cron/investigations + constant-time match).
+    if request_has_valid_cron_secret(request):
+        return await call_next(request)
     from hermes_cli.dashboard_auth.middleware import gated_auth_middleware
     return await gated_auth_middleware(request, call_next)
 
@@ -610,7 +629,11 @@ async def auth_middleware(request: Request, call_next):
         return await call_next(request)
     path = request.url.path
     if path.startswith("/api/") and path not in _PUBLIC_API_PATHS:
-        if not _has_valid_session_token(request) and not _has_valid_query_token(request, path):
+        if (
+            not _has_valid_session_token(request)
+            and not _has_valid_query_token(request, path)
+            and not request_has_valid_cron_secret(request)
+        ):
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Unauthorized"},

@@ -754,6 +754,15 @@ class _IdempotencyCache:
 
 _idem_cache = _IdempotencyCache()
 
+# Dedicated idempotency cache for POST /api/sessions/{id}/chat.  The default
+# _idem_cache TTL (300s) is too short for the HaR Stop-relay retry envelope:
+# the watchdog hook retries with a stable Idempotency-Key over ~650s (5 attempts
+# × 120s client timeout + backoff), so a 300s window lets the late retries miss
+# the cache and re-run the agent / re-deliver Discord (the 03h burst incident).
+# A separate instance keeps chat_completions/responses semantics untouched while
+# giving session-chat a window comfortably larger than the full retry envelope.
+_session_chat_idem = _IdempotencyCache(ttl_seconds=1800)
+
 
 def _make_request_fingerprint(body: Dict[str, Any], keys: List[str]) -> str:
     from hashlib import sha256
@@ -2029,32 +2038,80 @@ class APIServerAdapter(BasePlatformAdapter):
         deliver_targets, deliver_skip, deliver_err = self._parse_deliver_to(body)
         if deliver_err is not None:
             return deliver_err
-        history = self._conversation_history_for_session(session_id)
-        result, usage = await self._run_agent(
-            user_message=user_message,
-            conversation_history=history,
-            ephemeral_system_prompt=system_prompt,
-            session_id=session_id,
-            gateway_session_key=gateway_session_key,
-        )
-        effective_session_id = result.get("session_id") if isinstance(result, dict) else session_id
-        final_response = _resolve_media_to_data_urls(result.get("final_response", "") if isinstance(result, dict) else "")
-        headers = {"X-Hermes-Session-Id": effective_session_id or session_id}
+
+        # The expensive turn — agent run, session-child creation/rotation, AND
+        # platform delivery — is wrapped in a single coroutine so an optional
+        # Idempotency-Key can coalesce concurrent retries and cache the *whole*
+        # outcome.  The HaR Stop-relay hook POSTs with a stable key
+        # (``stop#<fire_id>``) and a 120s client timeout that is shorter than the
+        # agent turn, so every attempt times out client-side and retries; without
+        # dedup each retry re-runs the agent and re-delivers Discord (the 03h
+        # burst).  Caching includes ``delivery`` so a cache-hit reply still
+        # reports the original delivery result — the hook then sees a successful
+        # delivery and skips its ``hermes send`` fallback.  Dedup happens *before*
+        # _run_agent, so a hit never forks a new child session.
+        async def _compute_session_chat() -> Dict[str, Any]:
+            history = self._conversation_history_for_session(session_id)
+            result, usage = await self._run_agent(
+                user_message=user_message,
+                conversation_history=history,
+                ephemeral_system_prompt=system_prompt,
+                session_id=session_id,
+                gateway_session_key=gateway_session_key,
+            )
+            effective_session_id = result.get("session_id") if isinstance(result, dict) else session_id
+            final_response = _resolve_media_to_data_urls(
+                result.get("final_response", "") if isinstance(result, dict) else ""
+            )
+            payload = {
+                "object": "hermes.session.chat.completion",
+                "session_id": effective_session_id or session_id,
+                "message": {"role": "assistant", "content": final_response},
+                "usage": usage,
+            }
+            if deliver_targets is not None:
+                payload["delivery"] = await self._deliver_chat_response(
+                    deliver_targets,
+                    final_response,
+                    deliver_skip,
+                    effective_session_id or session_id,
+                )
+            return payload
+
+        idempotency_key = request.headers.get("Idempotency-Key")
+        try:
+            if idempotency_key:
+                fp_body = dict(body)
+                fp_body["session_id"] = session_id
+                fp_body["gateway_session_key"] = gateway_session_key
+                fp = _make_request_fingerprint(
+                    fp_body,
+                    keys=[
+                        "session_id",
+                        "message",
+                        "system_message",
+                        "instructions",
+                        "deliver_to",
+                        "deliver_skip",
+                        "gateway_session_key",
+                    ],
+                )
+                payload = await _session_chat_idem.get_or_set(
+                    idempotency_key, fp, _compute_session_chat
+                )
+            else:
+                payload = await _compute_session_chat()
+        except Exception as e:
+            logger.error("Error running session chat: %s", e, exc_info=True)
+            return web.json_response(
+                _openai_error(f"Internal server error: {e}", err_type="server_error"),
+                status=500,
+            )
+
+        effective_session_id = payload.get("session_id") or session_id
+        headers = {"X-Hermes-Session-Id": effective_session_id}
         if gateway_session_key:
             headers["X-Hermes-Session-Key"] = gateway_session_key
-        payload = {
-            "object": "hermes.session.chat.completion",
-            "session_id": effective_session_id or session_id,
-            "message": {"role": "assistant", "content": final_response},
-            "usage": usage,
-        }
-        if deliver_targets is not None:
-            payload["delivery"] = await self._deliver_chat_response(
-                deliver_targets,
-                final_response,
-                deliver_skip,
-                effective_session_id or session_id,
-            )
         # default=str : ceinture+bretelles — un objet non sérialisable résiduel
         # dans payload["delivery"] (cf. bug SendResult, corrigé à la source dans
         # delivery._jsonable_send_result) ne doit plus transformer une livraison

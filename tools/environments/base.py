@@ -352,8 +352,20 @@ class BaseEnvironment(ABC):
 
     _SNAPSHOT_EXCLUDE_PATTERN = "^declare -x HERMES_(SESSION|CRON_AUTO_DELIVER)_"
 
+    def _snapshot_tmp_assign(self) -> str:
+        """Assign a per-invocation temp snapshot path (avoids $BASHPID in pipelines)."""
+        base = shlex.quote(self._snapshot_path + ".tmp.")
+        return f"__hermes_snap_tmp={base}$BASHPID"
+
+    def _snapshot_export_filter_cmd(self) -> str:
+        """Dump exports to $__hermes_snap_tmp, excluding session-identity vars."""
+        return (
+            f"export -p | grep -vE '{self._SNAPSHOT_EXCLUDE_PATTERN}' "
+            f"> \"$__hermes_snap_tmp\""
+        )
+
     def _snapshot_export_cmd(self, quoted_snap: str) -> str:
-        """Dump exports to snapshot file, excluding session-identity vars."""
+        """Dump exports to quoted_snap, excluding session-identity vars."""
         return (
             f"export -p | grep -vE '{self._SNAPSHOT_EXCLUDE_PATTERN}' "
             f"> {quoted_snap}"
@@ -405,7 +417,8 @@ class BaseEnvironment(ABC):
         _snap_tmp = shlex.quote(self._snapshot_path + ".tmp.") + "$BASHPID"
         bootstrap = (
             f"umask 077\n"
-            f"export -p > {_snap_tmp}\n"
+            f"{self._snapshot_tmp_assign()}\n"
+            f"{self._snapshot_export_filter_cmd()}\n"
             # Dump function definitions, filtering out private (``_``-prefixed)
             # helpers — mainly bash-completion internals (``_git``, ``_make``…)
             # — by NAME, not by line.  A naive ``declare -f | grep -vE '^_[^_]'``
@@ -420,14 +433,14 @@ class BaseEnvironment(ABC):
             # very functions we meant to drop.
             f"__hermes_fns=$(declare -F | awk '{{print $3}}' | grep -vE '^_[^_]') || true\n"
             f"[ -n \"$__hermes_fns\" ] && declare -f $__hermes_fns "
-            f">> {_snap_tmp} 2>/dev/null || true\n"
-            f"alias -p >> {_snap_tmp}\n"
-            f"echo 'shopt -s expand_aliases' >> {_snap_tmp}\n"
-            f"echo 'set +e' >> {_snap_tmp}\n"
-            f"echo 'set +u' >> {_snap_tmp}\n"
+            f">> \"$__hermes_snap_tmp\" 2>/dev/null || true\n"
+            f"alias -p >> \"$__hermes_snap_tmp\"\n"
+            f"echo 'shopt -s expand_aliases' >> \"$__hermes_snap_tmp\"\n"
+            f"echo 'set +e' >> \"$__hermes_snap_tmp\"\n"
+            f"echo 'set +u' >> \"$__hermes_snap_tmp\"\n"
             # Publish atomically only if assembly succeeded; otherwise drop the
             # partial temp rather than leave it to be sourced or orphaned.
-            f"mv -f {_snap_tmp} {_quoted_snap} || rm -f {_snap_tmp}\n"
+            f"mv -f \"$__hermes_snap_tmp\" {_quoted_snap} || rm -f \"$__hermes_snap_tmp\"\n"
             f"builtin cd -- {_quoted_cwd} 2>/dev/null || true\n"
             f"pwd -P > {_quoted_cwd_file} 2>/dev/null || true\n"
             f"printf '\\n{self._cwd_marker}%s{self._cwd_marker}\\n' \"$(pwd -P)\"\n"
@@ -489,8 +502,10 @@ class BaseEnvironment(ABC):
         # writers never share a temp name and clobber each other before the mv.
         # Static path shlex-quoted (Windows/spaces); ``$BASHPID`` left to expand.
         _snap_tmp = shlex.quote(self._snapshot_path + ".tmp.") + "$BASHPID"
-
         parts = []
+
+        # Assign temp snapshot path once; reuse in filtered export + atomic mv.
+        parts.append(self._snapshot_tmp_assign())
 
         # Source snapshot (env vars from previous commands).
         # Redirect stdout to /dev/null: on macOS (bash 3.2 and certain
@@ -522,8 +537,9 @@ class BaseEnvironment(ABC):
         # orphaned (cleaned up wholesale in LocalEnvironment.cleanup too).
         if self._snapshot_ready:
             parts.append(
-                f"{{ {self._snapshot_export_cmd(_snap_tmp)} && mv -f {_snap_tmp} {_quoted_snap}; }} "
-                f"2>/dev/null || rm -f {_snap_tmp} 2>/dev/null || true"
+                f"{{ {self._snapshot_export_filter_cmd()} && "
+                f"mv -f \"$__hermes_snap_tmp\" {_quoted_snap}; }} "
+                f"2>/dev/null || rm -f \"$__hermes_snap_tmp\" 2>/dev/null || true"
             )
 
         # Write CWD to file (local reads this) and stdout marker (remote parses this)
