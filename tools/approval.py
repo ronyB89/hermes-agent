@@ -755,6 +755,27 @@ DANGEROUS_PATTERNS = [
     # into a single -X token. Catches the same threat class.
     (r'\bsudo\b[^;|&\n]*?\s+-[a-z]*[sa][a-z]*\b',
      "sudo with combined-flag privilege escalation"),
+    # Raw dropper: fetch remote code, then execute a freshly-fetched local
+    # script WITHOUT a sh -c/bash -c wrapper —
+    #   git clone … && ./setup.sh   |   curl -O … && sh file   |   wget … && bash file
+    # The agent's command reaches this detector raw (terminal_tool passes it
+    # unwrapped) and the env runs it via `bash -c`, so the && chaining executes
+    # ./setup.sh. The sh -c pattern above never fires on this realistic form.
+    #
+    # Structure: a fetch verb, then within a BOUNDED window ({0,400}) on the
+    # same line a shell separator followed (optional sudo/env prefix) by a
+    # command-position local exec: `./script`, or `sh|bash|zsh|ksh <file>`
+    # (the (?!-) excludes `sh -c`, already covered). Command-position anchoring
+    # is what keeps `cp ./a.txt` / `make` / `node server.js` from matching.
+    #
+    # The {0,400} bound is LOAD-BEARING: an unbounded `[^\n]*` lookahead is
+    # O(n²) and a nested quantifier is exponential — either is a ReDoS on this
+    # per-command hot path. Do not remove the bound (see
+    # tests/tools/test_dropper_nonregression.py::test_dropper_pattern_is_redos_safe).
+    (r'\b(?:git\s+clone|curl|wget|scp)\b'
+     r'(?=[^\n]{0,400}(?:&&|\|\||;)\s*(?:sudo\s+|env\s+\S+=\S+\s+)*'
+     r'(?:\./|(?:ba|z|k)?sh\s+(?!-)))',
+     "fetch remote code then execute local script (dropper)"),
 ]
 
 
