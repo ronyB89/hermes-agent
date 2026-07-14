@@ -21,12 +21,8 @@ from hermes_cli import web_server
 from hermes_cli import cron_validate_secret as cvs
 
 
-@pytest.fixture(autouse=True)
-def isolated_store(tmp_path, monkeypatch):
-    cron_dir = tmp_path / "cron"
-    monkeypatch.setattr(inv_mod, "_CRON_DIR", cron_dir)
-    monkeypatch.setattr(inv_mod, "INVESTIGATIONS_FILE", cron_dir / "investigations.json")
-    yield
+# Storage isolation comes from the global conftest HERMES_HOME redirect —
+# cron.investigations resolves its paths at call time.
 
 
 @pytest.fixture
@@ -175,21 +171,35 @@ def test_reject_archives_immediately(client):
     assert inv_mod.list_active_investigations() == []
 
 
-def test_approve_spawns_correction_for_existing_job(client, monkeypatch):
+def test_approve_spawns_hermes_orchestrator_for_existing_job(client, monkeypatch):
+    """Default engine (Dominus 2026-06-13 revised): approve launches the
+    autonomous Hermes ORCHESTRATOR mission (spawn_cron_fix_orchestrator) — the
+    scheduler does NOT drive Claude itself. The record stays 'approved' (never a
+    false green) and the response carries auto_execution='orchestrator_spawned'.
+    """
+    monkeypatch.delenv("HERMES_CRON_FIX_ENGINE", raising=False)
     inv = _pending_investigation(job_id="job1")
     monkeypatch.setattr(
         jobs_mod, "load_jobs", lambda: [{"id": "job1", "name": "Job One"}]
     )
 
-    executed = threading.Event()
     calls = {}
 
-    def fake_execute(inv_id, job):
+    def fake_spawn(inv_id, job):
         calls["inv_id"] = inv_id
         calls["job"] = job
-        executed.set()
+        return {"auto_execution": "orchestrator_spawned", "orchestrator_pid": 4242}
 
-    monkeypatch.setattr(scheduler_mod, "_execute_correction", fake_execute)
+    monkeypatch.setattr(scheduler_mod, "spawn_cron_fix_orchestrator", fake_spawn)
+    # Neither the direct-HaR nor the legacy headless path may run by default.
+    monkeypatch.setattr(
+        scheduler_mod, "spawn_cron_fix_har",
+        lambda *a: pytest.fail("direct HaR engine used in default orchestrator mode"),
+    )
+    monkeypatch.setattr(
+        scheduler_mod, "_execute_correction",
+        lambda *a: pytest.fail("legacy _execute_correction used in orchestrator mode"),
+    )
 
     resp = client.post(
         f"/api/cron/investigations/{inv['id']}/validate",
@@ -199,10 +209,42 @@ def test_approve_spawns_correction_for_existing_job(client, monkeypatch):
     assert resp.status_code == 200
     data = resp.json()
     assert data["status"] == "approved"
-    assert data["auto_execution"] == "spawned"
-    assert executed.wait(timeout=5), "correction thread never ran"
+    assert data["auto_execution"] == "orchestrator_spawned"
     assert calls["inv_id"] == inv["id"]
     assert calls["job"]["id"] == "job1"
+
+
+def test_har_engine_opt_in_uses_spawn_cron_fix_har(client, monkeypatch):
+    """HERMES_CRON_FIX_ENGINE=har → the opt-in direct-HaR path
+    (spawn_cron_fix_har); the orchestrator must NOT be used."""
+    monkeypatch.setenv("HERMES_CRON_FIX_ENGINE", "har")
+    inv = _pending_investigation(job_id="job1")
+    monkeypatch.setattr(
+        jobs_mod, "load_jobs", lambda: [{"id": "job1", "name": "Job One"}]
+    )
+
+    calls = {}
+
+    def fake_spawn(inv_id, job):
+        calls["inv_id"] = inv_id
+        return {"auto_execution": "har_spawned", "har_session": "har-test[1]"}
+
+    monkeypatch.setattr(scheduler_mod, "spawn_cron_fix_har", fake_spawn)
+    monkeypatch.setattr(
+        scheduler_mod, "spawn_cron_fix_orchestrator",
+        lambda *a: pytest.fail("orchestrator used despite har engine"),
+    )
+
+    resp = client.post(
+        f"/api/cron/investigations/{inv['id']}/validate",
+        json={"decision": "approve"},
+        headers=_token_headers(),
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "approved"
+    assert data["auto_execution"] == "har_spawned"
+    assert calls["inv_id"] == inv["id"]
 
 
 def test_approve_with_missing_job_archives_as_execution_failed(client, monkeypatch):
@@ -225,9 +267,13 @@ def test_approve_with_missing_job_archives_as_execution_failed(client, monkeypat
 
 def test_double_validation_blocked_with_409(client, monkeypatch):
     """Re-clicking approve after a decision must 409, not double-spawn."""
+    monkeypatch.delenv("HERMES_CRON_FIX_ENGINE", raising=False)
     inv = _pending_investigation(job_id="job1")
     monkeypatch.setattr(jobs_mod, "load_jobs", lambda: [{"id": "job1"}])
-    monkeypatch.setattr(scheduler_mod, "_execute_correction", lambda *a: None)
+    monkeypatch.setattr(
+        scheduler_mod, "spawn_cron_fix_orchestrator",
+        lambda *a: {"auto_execution": "orchestrator_spawned"},
+    )
 
     first = client.post(
         f"/api/cron/investigations/{inv['id']}/validate",
@@ -241,3 +287,83 @@ def test_double_validation_blocked_with_409(client, monkeypatch):
         headers=_token_headers(),
     )
     assert second.status_code == 409
+
+
+def test_concurrent_approvals_spawn_exactly_once(client, monkeypatch):
+    """Two truly concurrent approvals: validate() is compare-and-set under
+    the store lock, so exactly one wins (200) and one loses (409), and the
+    correction is spawned exactly once."""
+    monkeypatch.delenv("HERMES_CRON_FIX_ENGINE", raising=False)
+    inv = _pending_investigation(job_id="job1")
+    monkeypatch.setattr(jobs_mod, "load_jobs", lambda: [{"id": "job1"}])
+
+    spawn_count = []
+    monkeypatch.setattr(
+        scheduler_mod, "spawn_cron_fix_orchestrator",
+        lambda *a: (spawn_count.append(1), {"auto_execution": "orchestrator_spawned"})[1],
+    )
+
+    barrier = threading.Barrier(2)
+    statuses = []
+
+    def hit():
+        barrier.wait(timeout=5)
+        resp = client.post(
+            f"/api/cron/investigations/{inv['id']}/validate",
+            json={"decision": "approve"},
+            headers=_token_headers(),
+        )
+        statuses.append(resp.status_code)
+
+    threads = [threading.Thread(target=hit) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert sorted(statuses) == [200, 409]
+    # Give any (erroneous) second daemon thread a moment to run
+    deadline = threading.Event()
+    deadline.wait(0.3)
+    assert len(spawn_count) == 1
+
+
+def test_legacy_engine_uses_execute_correction(client, monkeypatch):
+    """HERMES_CRON_FIX_ENGINE=legacy → the headless _execute_correction path,
+    auto_execution='spawned'; the HaR engine must NOT be used."""
+    monkeypatch.setenv("HERMES_CRON_FIX_ENGINE", "legacy")
+    inv = _pending_investigation(job_id="job1")
+    monkeypatch.setattr(
+        jobs_mod, "load_jobs", lambda: [{"id": "job1", "name": "Job One"}]
+    )
+
+    executed = threading.Event()
+    calls = {}
+
+    def fake_execute(inv_id, job):
+        calls["inv_id"] = inv_id
+        calls["job"] = job
+        executed.set()
+
+    monkeypatch.setattr(scheduler_mod, "_execute_correction", fake_execute)
+    monkeypatch.setattr(
+        scheduler_mod, "spawn_cron_fix_har",
+        lambda *a: pytest.fail("HaR engine used despite legacy mode"),
+    )
+    monkeypatch.setattr(
+        scheduler_mod, "spawn_cron_fix_orchestrator",
+        lambda *a: pytest.fail("orchestrator used despite legacy mode"),
+    )
+
+    resp = client.post(
+        f"/api/cron/investigations/{inv['id']}/validate",
+        json={"decision": "approve"},
+        headers=_token_headers(),
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "approved"
+    assert data["auto_execution"] == "spawned"
+    assert executed.wait(timeout=5), "legacy correction thread never ran"
+    assert calls["inv_id"] == inv["id"]
+    assert calls["job"]["id"] == "job1"

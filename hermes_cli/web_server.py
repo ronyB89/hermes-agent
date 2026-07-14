@@ -452,6 +452,37 @@ def _is_accepted_host(host_header: str, bound_host: str) -> bool:
     return host_only == bound_lc
 
 
+# --- Incident-response hardening (Dominus local port) -------------------------
+# Secret-reveal and ops endpoints are an RCE/exfil surface. Blocked by default
+# (even on loopback); set HERMES_DASHBOARD_ALLOW_DANGEROUS=1 to re-enable.
+_IR_BLOCK_DANGEROUS = os.environ.get(
+    "HERMES_DASHBOARD_ALLOW_DANGEROUS", ""
+).strip().lower() not in ("1", "true", "yes", "on")
+
+
+@app.middleware("http")
+async def ir_block_dangerous_endpoints(request: Request, call_next):
+    if _IR_BLOCK_DANGEROUS:
+        p = request.url.path
+        m = request.method
+        if (
+            p.startswith("/api/env/reveal")
+            or (m in ("POST", "PUT", "DELETE") and (
+                p == "/api/gateway/restart"
+                or p == "/api/hermes/update"
+                or p == "/api/cron/jobs"
+                or (p.startswith("/api/cron/jobs/") and (p.endswith("/trigger") or m == "PUT"))
+                or (p.startswith("/api/profiles/") and p.endswith("/open-terminal"))
+            ))
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Disabled by incident-response hardening; "
+                                   "set HERMES_DASHBOARD_ALLOW_DANGEROUS=1 to re-enable."},
+            )
+    return await call_next(request)
+
+
 @app.middleware("http")
 async def host_header_middleware(request: Request, call_next):
     """Reject requests whose Host header doesn't match the bound interface.

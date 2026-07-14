@@ -260,12 +260,12 @@ class TestPrunePersistsToDisk:
 
         # Verify pre-prune state on disk.
         saved_pre = json.loads((tmp_path / "sessions.json").read_text())
-        assert set(saved_pre.keys()) == {"stale", "fresh"}
+        assert {k for k in saved_pre if not k.startswith("_")} == {"stale", "fresh"}
 
         # Prune and check disk.
         store.prune_old_entries(max_age_days=90)
         saved_post = json.loads((tmp_path / "sessions.json").read_text())
-        assert set(saved_post.keys()) == {"fresh"}
+        assert {k for k in saved_post if not k.startswith("_")} == {"fresh"}
 
 
 class TestGatewayConfigSerialization:
