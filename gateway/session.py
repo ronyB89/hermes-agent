@@ -1178,7 +1178,7 @@ class SessionStore:
         if stale_keys or recovered_keys:
             self._save()
 
-    def _save(self) -> None:
+    def _save(self, *, preserve_external: bool = True) -> None:
         """Persist the routing index (session key -> ID mapping).
 
         state.db's ``gateway_routing`` table is the primary store (#9006
@@ -1188,6 +1188,10 @@ class SessionStore:
         sessions.json is additionally written for backward compatibility
         (external tooling, downgrade safety) unless the user disables it via
         ``gateway.write_sessions_json: false`` in config.yaml.
+
+        ``preserve_external`` merges unknown on-disk sessions.json entries
+        before rewrite so cron-created Discord forum threads survive gateway
+        saves. Prune paths pass ``preserve_external=False``.
         """
         data = {key: entry.to_dict() for key, entry in self._entries.items()}
 
@@ -1212,13 +1216,24 @@ class SessionStore:
         # disabled we still fall back to it if the DB write failed, so the
         # index is never lost entirely.
         if getattr(self, "_write_sessions_json", True) or not db_saved:
-            self._save_sessions_json(data)
+            self._save_sessions_json(data, preserve_external=preserve_external)
 
-    def _save_sessions_json(self, data: Dict[str, Any]) -> None:
+    def _save_sessions_json(
+        self, data: Dict[str, Any], *, preserve_external: bool = True,
+    ) -> None:
         """Write the legacy sessions.json mirror of the routing index."""
         import tempfile
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         sessions_file = self.sessions_dir / "sessions.json"
+
+        if preserve_external and sessions_file.exists():
+            try:
+                with open(sessions_file, "r", encoding="utf-8") as f:
+                    for key, entry_data in json.load(f).items():
+                        if not str(key).startswith("_"):
+                            data.setdefault(key, entry_data)
+            except Exception as e:
+                logger.debug("Could not merge external sessions before save: %s", e)
 
         # Self-documenting sentinel so anyone who inspects this file directly
         # understands what it is and where CLI/TUI sessions actually live. Keys
@@ -2041,7 +2056,7 @@ class SessionStore:
             for key in removed_keys:
                 self._entries.pop(key, None)
             if removed_keys:
-                self._save()
+                self._save(preserve_external=False)
 
         if removed_keys:
             logger.info(

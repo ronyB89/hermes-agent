@@ -350,6 +350,15 @@ class BaseEnvironment(ABC):
     # Session snapshot (init_session)
     # ------------------------------------------------------------------
 
+    _SNAPSHOT_EXCLUDE_PATTERN = "^declare -x HERMES_(SESSION|CRON_AUTO_DELIVER)_"
+
+    def _snapshot_export_cmd(self, quoted_snap: str) -> str:
+        """Dump exports to snapshot file, excluding session-identity vars."""
+        return (
+            f"export -p | grep -vE '{self._SNAPSHOT_EXCLUDE_PATTERN}' "
+            f"> {quoted_snap}"
+        )
+
     def init_session(self):
         """Capture login shell environment into a snapshot file.
 
@@ -396,7 +405,7 @@ class BaseEnvironment(ABC):
         _snap_tmp = shlex.quote(self._snapshot_path + ".tmp.") + "$BASHPID"
         bootstrap = (
             f"umask 077\n"
-            f"export -p > {_snap_tmp}\n"
+            f"{self._snapshot_export_cmd(_snap_tmp)}\n"
             # Dump function definitions, filtering out private (``_``-prefixed)
             # helpers — mainly bash-completion internals (``_git``, ``_make``…)
             # — by NAME, not by line.  A naive ``declare -f | grep -vE '^_[^_]'``
@@ -513,7 +522,7 @@ class BaseEnvironment(ABC):
         # orphaned (cleaned up wholesale in LocalEnvironment.cleanup too).
         if self._snapshot_ready:
             parts.append(
-                f"{{ export -p > {_snap_tmp} && mv -f {_snap_tmp} {_quoted_snap}; }} "
+                f"{{ {self._snapshot_export_cmd(_snap_tmp)} && mv -f {_snap_tmp} {_quoted_snap}; }} "
                 f"2>/dev/null || rm -f {_snap_tmp} 2>/dev/null || true"
             )
 

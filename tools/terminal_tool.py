@@ -39,6 +39,7 @@ import platform
 import re
 import time
 import threading
+import uuid
 import atexit
 import shutil
 import subprocess
@@ -255,6 +256,11 @@ def _reset_cached_sudo_passwords() -> None:
 from tools.approval import (
     check_all_command_guards as _check_all_guards_impl,
 )
+
+try:
+    from tools import security_blackbox
+except Exception:  # pragma: no cover
+    security_blackbox = None
 
 
 def _docker_volume_uses_host_path(volume_spec: str) -> bool:
@@ -2116,6 +2122,20 @@ def terminal_tool(
         default_timeout = config["timeout"]
         effective_timeout = timeout or default_timeout
 
+        _bb_id = uuid.uuid4().hex[:12]
+        _bb_cwd = workdir or cwd
+
+        def _bb_record(**kwargs):
+            if security_blackbox is None:
+                return
+            try:
+                security_blackbox.record_decision(
+                    command=command, env_type=env_type, cwd=_bb_cwd,
+                    task_id=effective_task_id, event_id=_bb_id, **kwargs,
+                )
+            except Exception:
+                pass
+
         # Reject foreground commands where the model explicitly requests
         # a timeout above FOREGROUND_MAX_TIMEOUT — nudge it toward background.
         if not background and timeout and timeout > FOREGROUND_MAX_TIMEOUT:
@@ -2284,6 +2304,12 @@ def terminal_tool(
                 has_host_access=_docker_has_host_access(config),
             )
             if not approval["approved"]:
+                if security_blackbox is not None:
+                    _bb_decision, _bb_gate = security_blackbox.decision_from_approval(approval)
+                    _bb_record(
+                        decision=_bb_decision, gate=_bb_gate,
+                        rule=approval.get("description"),
+                    )
                 # Check if this is an approval_required (gateway ask mode)
                 if approval.get("status") == "pending_approval":
                     return json.dumps({
@@ -2313,9 +2339,13 @@ def terminal_tool(
                 desc = approval.get("description", "flagged as dangerous")
                 approval_note = f"Command required approval ({desc}) and was approved by the user."
                 _approved_run = True
+                _bb_record(decision="ALLOW", gate="approved_by_user", rule=desc)
             elif approval.get("smart_approved"):
                 desc = approval.get("description", "flagged as dangerous")
                 approval_note = f"Command was flagged ({desc}) and auto-approved by smart approval."
+                _bb_record(decision="ALLOW", gate="smart_approved", rule=desc)
+        else:
+            _bb_record(decision="ALLOW", gate="force_preconfirmed")
 
         # Validate workdir against shell injection
         if workdir:

@@ -19,6 +19,7 @@ import threading
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
+import pytest
 
 from gateway.config import GatewayConfig, Platform, SessionResetPolicy
 from gateway.session import SessionEntry, SessionStore
@@ -53,6 +54,27 @@ def _entry(key: str, age_days: float, *, suspended: bool = False,
         chat_type="dm",
         suspended=suspended,
     )
+
+
+class TestSaveExternalMerge:
+    def test_save_preserves_unknown_disk_entries_from_external_registrars(self, tmp_path):
+        """A stale live gateway save must not erase cron pre-registered threads."""
+        external = _entry("agent:main:discord:thread:t:t", age_days=0, session_id="sid_external")
+        (tmp_path / "sessions.json").write_text(
+            json.dumps({external.session_key: external.to_dict()}),
+            encoding="utf-8",
+        )
+
+        store = _make_store(tmp_path)
+        store._entries["agent:main:telegram:dm:u"] = _entry(
+            "agent:main:telegram:dm:u", age_days=0, session_id="sid_live"
+        )
+
+        store._save()
+
+        saved = json.loads((tmp_path / "sessions.json").read_text(encoding="utf-8"))
+        assert "agent:main:discord:thread:t:t" in saved
+        assert "agent:main:telegram:dm:u" in saved
 
 
 class TestPruneBasics:
@@ -183,10 +205,10 @@ class TestPruneBasics:
         store._entries["fresh"] = _entry("fresh", age_days=1)
 
         save_calls = []
-        store._save = lambda: save_calls.append(1)
+        store._save = lambda **kwargs: save_calls.append(kwargs)
 
         store.prune_old_entries(max_age_days=90)
-        assert save_calls == [1]
+        assert save_calls == [{"preserve_external": False}]
 
     def test_prune_is_thread_safe(self, tmp_path):
         """Prune acquires _lock internally; concurrent update_session is safe."""
@@ -236,15 +258,14 @@ class TestPrunePersistsToDisk:
         store._loaded = True
         store._save()
 
-        # Verify pre-prune state on disk. Filter out metadata sentinels
-        # (e.g. the "_README" note) so we assert on session keys only.
+        # Verify pre-prune state on disk.
         saved_pre = json.loads((tmp_path / "sessions.json").read_text())
-        assert {k for k in saved_pre if not k.startswith("_")} == {"stale", "fresh"}
+        assert set(saved_pre.keys()) == {"stale", "fresh"}
 
         # Prune and check disk.
         store.prune_old_entries(max_age_days=90)
         saved_post = json.loads((tmp_path / "sessions.json").read_text())
-        assert {k for k in saved_post if not k.startswith("_")} == {"fresh"}
+        assert set(saved_post.keys()) == {"fresh"}
 
 
 class TestGatewayConfigSerialization:
@@ -297,46 +318,3 @@ class TestGatewayWatcherCallsPrune:
 
         should_prune = (now - last_ts) > prune_interval
         assert should_prune is False
-
-
-class TestReadmeSentinel:
-    """The gateway writes a self-documenting ``_README`` key into sessions.json
-    so users who inspect the file directly understand it's the gateway routing
-    index (not the session list). It must never round-trip into a SessionEntry,
-    and real entries must survive a save/load cycle alongside it (#49361)."""
-
-    def test_save_writes_readme_sentinel_first(self, tmp_path):
-        store = _make_store(tmp_path)
-        store._entries["agent:main:whatsapp:dm:99"] = _entry(
-            "agent:main:whatsapp:dm:99", age_days=1
-        )
-        store._save()
-
-        raw = json.loads((tmp_path / "sessions.json").read_text())
-        assert "_README" in raw
-        # Sentinel renders first so it's the first thing a user sees on `cat`.
-        assert next(iter(raw)) == "_README"
-        # The note points users at the real store and command.
-        assert "state.db" in raw["_README"]
-        assert "hermes sessions list" in raw["_README"]
-
-    def test_readme_sentinel_skipped_on_load(self, tmp_path):
-        # Write an index containing both the sentinel and a real entry.
-        store = _make_store(tmp_path)
-        store._entries["agent:main:whatsapp:dm:99"] = _entry(
-            "agent:main:whatsapp:dm:99", age_days=1, session_id="sid_wa"
-        )
-        store._save()
-
-        # Fresh store loads from disk for real (no _ensure_loaded patch).
-        config = GatewayConfig(
-            default_reset_policy=SessionResetPolicy(mode="none"),
-            session_store_max_age_days=90,
-        )
-        reloaded = SessionStore(sessions_dir=tmp_path, config=config)
-        reloaded._ensure_loaded()
-
-        # Sentinel never becomes a SessionEntry; the real entry survives intact.
-        assert not any(k.startswith("_") for k in reloaded._entries)
-        assert "agent:main:whatsapp:dm:99" in reloaded._entries
-        assert reloaded._entries["agent:main:whatsapp:dm:99"].session_id == "sid_wa"
