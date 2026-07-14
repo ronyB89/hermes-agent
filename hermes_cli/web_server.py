@@ -10371,6 +10371,198 @@ async def instantiate_blueprint(body: AutomationBlueprintInstantiate, profile: s
 
 
 # ---------------------------------------------------------------------------
+# Cron investigation endpoints (Dominus local port onto 0.18 web_server)
+# ---------------------------------------------------------------------------
+
+
+class InvestigationValidate(BaseModel):
+    decision: str  # "approve" or "reject"
+
+
+@app.get("/api/cron/investigations")
+async def list_cron_investigations():
+    from cron.investigations import list_active_investigations
+    return {"investigations": list_active_investigations()}
+
+
+@app.get("/api/cron/investigations/{inv_id}")
+async def get_cron_investigation(inv_id: str):
+    from cron.investigations import get_investigation
+    inv = get_investigation(inv_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    return inv
+
+
+async def _run_cron_fix_engine(inv_id: str, job: dict) -> dict:
+    engine = os.getenv("HERMES_CRON_FIX_ENGINE", "orchestrator").strip().lower()
+
+    if engine == "legacy":
+        import threading as _threading
+
+        from cron.scheduler import _execute_correction
+
+        _threading.Thread(
+            target=_execute_correction,
+            args=(inv_id, job),
+            daemon=True,
+            name=f"exec-{inv_id[:16]}",
+        ).start()
+        _log.info(
+            "Investigation %s approved — legacy headless correction spawned", inv_id
+        )
+        return {"auto_execution": "spawned", "_legacy_spawned": True}
+
+    if engine == "har":
+        from cron.scheduler import spawn_cron_fix_har
+
+        spawn = await asyncio.to_thread(spawn_cron_fix_har, inv_id, job)
+        _log.info(
+            "Investigation %s approved — HaR (direct) engine result=%s",
+            inv_id, (spawn or {}).get("auto_execution"),
+        )
+        return spawn or {}
+
+    from cron.scheduler import spawn_cron_fix_orchestrator
+
+    spawn = await asyncio.to_thread(spawn_cron_fix_orchestrator, inv_id, job)
+    _log.info(
+        "Investigation %s approved — Hermes orchestrator engine result=%s",
+        inv_id, (spawn or {}).get("auto_execution"),
+    )
+    return spawn or {}
+
+
+@app.post("/api/cron/investigations/{inv_id}/validate")
+async def validate_cron_investigation(inv_id: str, body: InvestigationValidate):
+    from cron.investigations import (
+        InvalidTransitionError,
+        archive,
+        get_investigation,
+        set_execution_result,
+        validate,
+    )
+
+    if body.decision not in ("approve", "reject"):
+        raise HTTPException(
+            status_code=400, detail='decision must be "approve" or "reject"'
+        )
+
+    inv = get_investigation(inv_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+
+    try:
+        updated = validate(inv_id, body.decision)
+    except InvalidTransitionError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f'Investigation is in status "{exc.current_status}", '
+                f'expected "pending_validation"'
+            ),
+        )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+
+    if body.decision == "reject":
+        archived = archive(inv_id, "rejected")
+        result = dict(archived or updated)
+        result["auto_execution"] = "none"
+        return result
+
+    job = None
+    try:
+        from cron.jobs import load_jobs
+        for j in load_jobs():
+            if j.get("id") == inv.get("job_id"):
+                job = j
+                break
+    except Exception as exc:
+        _log.warning("Investigation %s: jobs.json lookup failed: %s", inv_id, exc)
+
+    if job is None:
+        archived = set_execution_result(
+            inv_id,
+            False,
+            f"Job '{inv.get('job_id')}' introuvable dans jobs.json — "
+            "aucune action corrective possible.",
+        )
+        result = dict(archived or updated)
+        result["auto_execution"] = "job_missing"
+        return result
+
+    spawn = await _run_cron_fix_engine(inv_id, job)
+    if spawn.get("_legacy_spawned"):
+        result = dict(updated)
+        result["auto_execution"] = "spawned"
+        return result
+
+    result = dict(get_investigation(inv_id) or updated)
+    result["auto_execution"] = spawn.get("auto_execution", "orchestrator_spawned")
+    if spawn.get("error"):
+        result["execution_error"] = spawn["error"]
+    return result
+
+
+@app.post("/api/cron/investigations/{inv_id}/resume")
+async def resume_cron_investigation(inv_id: str):
+    from cron.investigations import (
+        NotResumableError,
+        get_investigation,
+        resume_investigation,
+        set_execution_result,
+    )
+
+    inv = get_investigation(inv_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+
+    try:
+        reopened = resume_investigation(inv_id)
+    except NotResumableError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if not reopened:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+
+    job = None
+    try:
+        from cron.jobs import load_jobs
+        for j in load_jobs():
+            if j.get("id") == reopened.get("job_id"):
+                job = j
+                break
+    except Exception as exc:
+        _log.warning("Investigation %s resume: jobs.json lookup failed: %s", inv_id, exc)
+
+    if job is None:
+        archived = set_execution_result(
+            inv_id,
+            False,
+            f"Job '{reopened.get('job_id')}' introuvable dans jobs.json — "
+            "reprise impossible.",
+        )
+        result = dict(archived or reopened)
+        result["auto_execution"] = "job_missing"
+        result["resumed"] = True
+        return result
+
+    spawn = await _run_cron_fix_engine(inv_id, job)
+    if spawn.get("_legacy_spawned"):
+        result = dict(reopened)
+        result["auto_execution"] = "spawned"
+        result["resumed"] = True
+        return result
+
+    result = dict(get_investigation(inv_id) or reopened)
+    result["auto_execution"] = spawn.get("auto_execution", "orchestrator_spawned")
+    result["resumed"] = True
+    if spawn.get("error"):
+        result["execution_error"] = spawn["error"]
+    return result
+
+
+# ---------------------------------------------------------------------------
 # MCP server endpoints — list / add / remove / test.
 #
 # Wraps the same config data layer the CLI uses (hermes_cli.mcp_config), so
