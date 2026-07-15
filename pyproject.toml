@@ -266,6 +266,17 @@ youtube = [
   # at first invocation with ModuleNotFoundError (issue #22243).
   "youtube-transcript-api==1.2.4",
 ]
+ics-bridge = [
+  # Required by skills/ics-bridge (scripts/outlook_ics_bridge.py imports
+  # `from icalendar import Calendar`). The script runs on a cron schedule via
+  # the venv interpreter directly — there is no lazy-install hook on that path,
+  # so the package MUST be present in the venv. It was previously installed
+  # out-of-manifest and got dropped on the 2026-07-14 venv rebuild, breaking
+  # the hourly ics-bridge-sync job with ModuleNotFoundError (inv_026e9911f4db).
+  # Declared here (and added to [all]) so every rebuild reinstates it. Same
+  # rationale/shape as the youtube/google skill-dep extras above.
+  "icalendar==7.1.0",
+]
 # `hermes dashboard` (localhost SPA + API).  Not in core to keep the default install lean.
 # starlette==1.0.1 pinned for CVE-2026-48710 (BadHost) — fastapi pulls Starlette
 # transitively and pre-1.0.1 is the vulnerable range. See the mcp extra above.
@@ -302,6 +313,7 @@ all = [
   "hermes-agent[google]",
   "hermes-agent[web]",
   "hermes-agent[youtube]",
+  "hermes-agent[ics-bridge]",
 ]
 
 [project.scripts]
