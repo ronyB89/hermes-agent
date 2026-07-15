@@ -402,6 +402,33 @@ def _isolate_hermes_home(_hermetic_environment):
     return None
 
 
+@pytest.fixture(autouse=True)
+def _isolate_permanent_allowlist():
+    """Shield tests from the host's real ``command_allowlist``.
+
+    ``tools/approval.py`` calls ``load_permanent_allowlist()`` at module
+    import — which happens at collection time, BEFORE ``_hermetic_environment``
+    redirects HERMES_HOME — so entries permanently approved on the host (e.g.
+    ``execute_code`` via the gateway "Always" button) leak into
+    ``_permanent_approved`` for the whole process and short-circuit every
+    approval-flow test through ``is_approved()``. Snapshot, clear, and restore
+    the set around each test so results don't depend on the host's config.
+    """
+    A = sys.modules.get("tools.approval")
+    if A is None:
+        yield
+        return
+    with A._lock:
+        saved = set(A._permanent_approved)
+        A._permanent_approved.clear()
+    try:
+        yield
+    finally:
+        with A._lock:
+            A._permanent_approved.clear()
+            A._permanent_approved.update(saved)
+
+
 # ── Module-level state reset — replaced by per-file process isolation ──────
 #
 # Each test FILE runs in a freshly-spawned ``python -m pytest <file>``
