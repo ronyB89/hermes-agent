@@ -1071,8 +1071,16 @@ def _format_tirith_description(tirith_result: dict) -> str:
     return "Security scan — " + "; ".join(parts)
 
 
+def _should_skip_container_guards(env_type: str, has_host_access: bool = False) -> bool:
+    """Return True when the backend is isolated enough to skip dangerous-command prompts."""
+    if env_type == "docker":
+        return not has_host_access
+    return env_type in {"singularity", "modal", "daytona", "vercel_sandbox"}
+
+
 def check_all_command_guards(command: str, env_type: str,
                              approval_callback=None, *,
+                             has_host_access: bool = False,
                              headless_deny: bool = False) -> dict:
     """Run all pre-exec security checks and return a single approval decision.
 
@@ -1088,8 +1096,9 @@ def check_all_command_guards(command: str, env_type: str,
     non-sandboxed host. Container backends remain exempt and the hardline /
     sudo-stdin floors already block unconditionally above.
     """
-    # Skip containers for both checks
-    if env_type in {"docker", "singularity", "modal", "daytona"}:
+    # Skip isolated container backends. Docker stops skipping once host paths
+    # are bind-mounted into the sandbox.
+    if _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return {"approved": True, "message": None}
 
     # Hardline floor: unconditional block for catastrophic commands
@@ -1481,6 +1490,226 @@ def check_all_command_guards(command: str, env_type: str,
 
     return {"approved": True, "message": None,
             "user_approved": True, "description": combined_desc}
+
+
+def check_execute_code_guard(code: str, env_type: str,
+                             has_host_access: bool = False) -> dict:
+    """Approve an execute_code script before its child process is spawned."""
+    pattern_key = "execute_code"
+    description = (
+        "execute_code script execution. The script can spawn subprocesses or "
+        "mutate files without passing through terminal command approval; "
+        "approval is one-shot for this run."
+    )
+
+    if _should_skip_container_guards(env_type, has_host_access=has_host_access):
+        return {"approved": True, "message": None}
+
+    approval_mode = _get_approval_mode()
+    if _YOLO_MODE_FROZEN or is_current_session_yolo_enabled() or approval_mode == "off":
+        return {"approved": True, "message": None}
+
+    is_gateway = _is_gateway_approval_context()
+    is_ask = env_var_enabled("HERMES_EXEC_ASK")
+
+    if env_var_enabled("HERMES_CRON_SESSION"):
+        if _get_cron_approval_mode() == "deny":
+            return {
+                "approved": False,
+                "message": (
+                    "BLOCKED: execute_code runs arbitrary local Python "
+                    "(including subprocess calls that bypass shell-string "
+                    "approval checks). Cron jobs run without a user present "
+                    "to approve it. Use normal tools instead, or set "
+                    "approvals.cron_mode: approve only if this cron profile "
+                    "is intentionally trusted."
+                ),
+                "pattern_key": pattern_key,
+                "description": description,
+                "outcome": "blocked",
+                "user_consent": False,
+            }
+        return {"approved": True, "message": None}
+
+    if not is_gateway and not is_ask:
+        return {"approved": True, "message": None}
+
+    session_key = get_current_session_key()
+    command = f"execute_code <<'PY'\n{code}\nPY"
+
+    if is_approved(session_key, pattern_key):
+        return {"approved": True, "message": None}
+
+    if approval_mode == "smart":
+        verdict = _smart_approve(command, description)
+        if verdict == "approve":
+            return {"approved": True, "message": None,
+                    "smart_approved": True, "description": description}
+        if verdict == "deny" and not (is_gateway or is_ask):
+            return {
+                "approved": False,
+                "message": (
+                    "BLOCKED by smart approval: execute_code script "
+                    "execution was assessed as genuinely dangerous. "
+                    "Do NOT retry."
+                ),
+                "smart_denied": True,
+                "pattern_key": pattern_key,
+                "description": description,
+                "outcome": "denied",
+                "user_consent": False,
+            }
+        smart_denied_for_owner = verdict == "deny"
+    else:
+        smart_denied_for_owner = False
+
+    try:
+        from agent.redact import redact_sensitive_text
+        display_command = redact_sensitive_text(command)
+        display_code = redact_sensitive_text(code)
+        display_description = redact_sensitive_text(description)
+    except Exception:
+        display_command = command
+        display_code = code
+        display_description = description
+
+    notify_cb = None
+    with _lock:
+        notify_cb = _gateway_notify_cbs.get(session_key)
+
+    if notify_cb is None:
+        submit_pending(session_key, {
+            "command": display_command,
+            "pattern_key": pattern_key,
+            "pattern_keys": [pattern_key],
+            "description": display_description,
+            **({"smart_denied": True, "allow_permanent": False} if smart_denied_for_owner else {}),
+        })
+        result = {
+            "approved": False,
+            "pattern_key": pattern_key,
+            "status": "pending_approval",
+            "approval_pending": True,
+            "command": display_command,
+            "description": display_description,
+            "message": (
+                f"⚠️ {display_description}. Asking the user for approval.\n\n"
+                f"**Code:**\n```python\n{display_code}\n```"
+            ),
+        }
+        if smart_denied_for_owner:
+            result.update(smart_denied=True, allow_permanent=False)
+        return result
+
+    approval_data = {
+        "command": display_command,
+        "pattern_key": pattern_key,
+        "pattern_keys": [pattern_key],
+        "description": display_description,
+        "allow_permanent": not smart_denied_for_owner,
+        **({"smart_denied": True} if smart_denied_for_owner else {}),
+    }
+    entry = _ApprovalEntry(approval_data)
+    with _lock:
+        _gateway_queues.setdefault(session_key, []).append(entry)
+
+    _fire_approval_hook(
+        "pre_approval_request",
+        command=command,
+        description=display_description,
+        pattern_key=pattern_key,
+        pattern_keys=[pattern_key],
+        session_key=session_key,
+        surface="gateway",
+    )
+
+    try:
+        notify_cb(approval_data)
+    except Exception as exc:
+        logger.warning("Gateway execute_code approval notify failed: %s", exc)
+        with _lock:
+            queue = _gateway_queues.get(session_key, [])
+            if entry in queue:
+                queue.remove(entry)
+            if not queue:
+                _gateway_queues.pop(session_key, None)
+        return {
+            "approved": False,
+            "message": "BLOCKED: Failed to send execute_code approval request to user. Do NOT retry.",
+            "pattern_key": pattern_key,
+            "description": description,
+        }
+
+    timeout = _get_approval_config().get("gateway_timeout", 300)
+    try:
+        timeout = int(timeout)
+    except (ValueError, TypeError):
+        timeout = 300
+
+    try:
+        from tools.environments.base import touch_activity_if_due
+    except Exception:
+        touch_activity_if_due = None
+
+    _now = time.monotonic()
+    _deadline = _now + max(timeout, 0)
+    _activity_state = {"last_touch": _now, "start": _now}
+    resolved = False
+    while True:
+        _remaining = _deadline - time.monotonic()
+        if _remaining <= 0:
+            break
+        if entry.event.wait(timeout=min(1.0, _remaining)):
+            resolved = True
+            break
+        if touch_activity_if_due is not None:
+            touch_activity_if_due(_activity_state, "waiting for execute_code approval")
+
+    with _lock:
+        queue = _gateway_queues.get(session_key, [])
+        if entry in queue:
+            queue.remove(entry)
+        if not queue:
+            _gateway_queues.pop(session_key, None)
+
+    choice = entry.result
+    _outcome = "timeout" if not resolved else (choice if choice else "timeout")
+    _fire_approval_hook(
+        "post_approval_response",
+        command=command,
+        description=display_description,
+        pattern_key=pattern_key,
+        pattern_keys=[pattern_key],
+        session_key=session_key,
+        surface="gateway",
+        choice=_outcome,
+    )
+
+    if not resolved or choice is None or choice == "deny":
+        reason = "timed out without user response" if not resolved else "denied by user"
+        addendum = " Silence is not consent." if not resolved else ""
+        return {
+            "approved": False,
+            "message": (
+                f"BLOCKED: execute_code script {reason}.{addendum} "
+                "Do NOT retry, do NOT rephrase the script, and do NOT attempt "
+                "the same outcome via a different tool."
+            ),
+            "pattern_key": pattern_key,
+            "description": description,
+            "outcome": "timeout" if not resolved else "denied",
+            "user_consent": False,
+        }
+
+    if choice == "session":
+        approve_session(session_key, pattern_key)
+    elif choice == "always" and not smart_denied_for_owner:
+        approve_session(session_key, pattern_key)
+        approve_permanent(pattern_key)
+        save_permanent_allowlist(_permanent_approved)
+
+    return {"approved": True, "message": None,
+            "user_approved": True, "description": description}
 
 
 # Load permanent allowlist from config on module import
