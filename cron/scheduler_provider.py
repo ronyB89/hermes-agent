@@ -176,7 +176,7 @@ class InProcessCronScheduler(CronScheduler):
         while not stop_event.is_set():
             ok = False
             try:
-                cron_tick(verbose=False, adapters=adapters, loop=loop, sync=False)
+                cron_tick(verbose=False, adapters=adapters, loop=loop)
                 ok = True
             except BaseException as e:
                 # Catch BaseException (not just Exception) so a SystemExit from

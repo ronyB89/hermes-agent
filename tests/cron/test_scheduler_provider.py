@@ -66,9 +66,12 @@ def test_ticker_calls_tick_at_least_once_then_stops():
 
     assert not t.is_alive(), "ticker did not exit after stop_event was set"
     assert len(calls) >= 1, "ticker never called tick()"
-    # Contract: the ticker invokes tick with sync=False (fire-and-forget from
-    # the background thread, never the synchronous CLI path).
-    assert calls[0].get("sync") is False
+    # Contract: the ticker invokes tick with verbose=False (background loop,
+    # never the verbose CLI path) and no legacy `sync` kwarg — the 0.18
+    # scheduler's tick() has no `sync` parameter and always runs jobs to
+    # completion under its file lock.
+    assert calls[0].get("verbose") is False
+    assert "sync" not in calls[0]
 
 
 def test_desktop_ticker_calls_tick_then_stops():
@@ -98,7 +101,8 @@ def test_desktop_ticker_calls_tick_then_stops():
 
     assert not t.is_alive(), "desktop ticker did not exit after stop_event was set"
     assert len(calls) >= 1, "desktop ticker never called tick()"
-    assert calls[0].get("sync") is False
+    assert calls[0].get("verbose") is False
+    assert "sync" not in calls[0]
 
 
 # ── Phase 1: CronScheduler ABC + InProcessCronScheduler ──────────────────────
@@ -147,9 +151,9 @@ def test_abc_growth_stays_additive():
 
 
 def test_inprocess_provider_ticks_and_stops():
-    """The built-in provider drives cron.scheduler.tick(sync=False) on a loop
-    and exits promptly when stop_event is set — same contract as the raw
-    ticker characterized above."""
+    """The built-in provider drives cron.scheduler.tick() on a loop and exits
+    promptly when stop_event is set — same contract as the raw ticker
+    characterized above."""
     from cron.scheduler_provider import InProcessCronScheduler
 
     calls = []
@@ -171,7 +175,8 @@ def test_inprocess_provider_ticks_and_stops():
 
     assert not t.is_alive(), "provider did not exit after stop_event was set"
     assert len(calls) >= 1, "provider never called tick()"
-    assert calls[0].get("sync") is False
+    assert calls[0].get("verbose") is False
+    assert "sync" not in calls[0]
 
 
 def test_inprocess_provider_stop_is_noop():
