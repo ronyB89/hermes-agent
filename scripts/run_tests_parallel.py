@@ -42,8 +42,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, Future
@@ -253,67 +255,103 @@ def _run_one_file(
     cmd = [sys.executable, "-m", "pytest", str(file), *pytest_args]
     
     subproc_start = time.monotonic()
-    # launch the pytest process
-    proc = subprocess.Popen(
-        cmd,
-        cwd=repo_root,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        # skipping writing bytecode because we're running a bunch of parallel python processes on the same code
-        env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'},
-        # POSIX: place the child at the head of its own process group so
-        # _kill_tree can SIGKILL the group atomically.
-        # Windows: this maps to CREATE_NEW_PROCESS_GROUP in CPython 3.12+;
-        # _kill_tree handles the Windows path via taskkill /F /T.
-        start_new_session=True,
-    )
 
-    # Capture the pgid NOW, before the leader can exit and be reaped. Once
-    # the leader is reaped, os.getpgid(proc.pid) raises ProcessLookupError
-    # even though grandchildren in that group are still alive — defeating
-    # the whole cleanup. None on Windows where the pgid concept doesn't apply.
-    pgid: int | None = None
-    if sys.platform != "win32":
-        try:
-            pgid = os.getpgid(proc.pid)
-        except (ProcessLookupError, PermissionError):
-            pgid = None
+    # ── Hermetic HERMES_HOME, one per subprocess ───────────────────────────
+    # Set HERE, in the child's env, so it is in place BEFORE the interpreter
+    # starts — i.e. before pytest imports conftest or collects any test
+    # module. That ordering is the whole point: several modules snapshot
+    # ``get_hermes_home()`` into module-level constants at import time
+    # (cli._hermes_home, hermes_state.DEFAULT_DB_PATH, tui_gateway.server
+    # ._hermes_home, ...). A conftest fixture runs per-test, far too late to
+    # move those snapshots, so without this the snapshots bind to the real
+    # ~/.hermes and any bare SessionDB() / save_config_value() writes the
+    # developer's live install.
+    #
+    # Incident 2026-07-19: a 40-file run wrote model.default/provider/
+    # base_url into the real ~/.hermes/config.yaml and persisted 8 fake
+    # messages into the real state.db.
+    #
+    # One directory PER FILE (not one shared by the pool): workers run
+    # concurrently and would otherwise race on the same state.db/config.yaml.
+    tmp_home = tempfile.mkdtemp(prefix="hermes-test-home-")
+    for _sub in ("sessions", "cron", "memories", "skills", "logs"):
+        os.makedirs(os.path.join(tmp_home, _sub), exist_ok=True)
+    # save_config_value() falls back to the repository's cli-config.yaml when
+    # the user config is absent. Seed an empty valid config so test writes stay
+    # inside this per-file home instead of modifying the worktree.
+    Path(tmp_home, "config.yaml").write_text("{}\n", encoding="utf-8")
 
     try:
-        output, _ = proc.communicate(timeout=file_timeout)
-        rc = proc.returncode
-    except subprocess.TimeoutExpired:
-        _kill_tree(proc, pgid=pgid)
-        try:
-            output, _ = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            output = "(file timeout exceeded; output unavailable)"
-        rc = 124  # de facto convention for "killed by timeout".
-        output = (
-            f"({file_timeout:.0f}s exceeded; "
-            f"process tree SIGKILL'd)\n{output}"
+        # launch the pytest process
+        proc = subprocess.Popen(
+            cmd,
+            cwd=repo_root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            # skipping writing bytecode because we're running a bunch of parallel python processes on the same code
+            env={
+                **os.environ,
+                'PYTHONDONTWRITEBYTECODE': '1',
+                'HERMES_HOME': tmp_home,
+            },
+            # POSIX: place the child at the head of its own process group so
+            # _kill_tree can SIGKILL the group atomically.
+            # Windows: this maps to CREATE_NEW_PROCESS_GROUP in CPython 3.12+;
+            # _kill_tree handles the Windows path via taskkill /F /T.
+            start_new_session=True,
         )
-    except BaseException:
-        # KeyboardInterrupt / runner crash — make sure no zombie
-        # grandchildren outlive us.
-        _kill_tree(proc, pgid=pgid)
-        raise
-    else:
-        # Happy path: pytest exited on its own. Kill the group anyway in
-        # case it left grandchildren behind; already-dead is a no-op.
-        _kill_tree(proc, pgid=pgid)
 
-        output +=  "\n"
+        # Capture the pgid NOW, before the leader can exit and be reaped. Once
+        # the leader is reaped, os.getpgid(proc.pid) raises ProcessLookupError
+        # even though grandchildren in that group are still alive — defeating
+        # the whole cleanup. None on Windows where the pgid concept doesn't apply.
+        pgid: int | None = None
+        if sys.platform != "win32":
+            try:
+                pgid = os.getpgid(proc.pid)
+            except (ProcessLookupError, PermissionError):
+                pgid = None
 
-    if rc == 5:
-        # No tests collected — every test in the file was filtered out.
-        # Treat as a pass; surface info in a slightly distinct status
-        # so the operator can spot it.
-        rc = 0
-    summary = _parse_pytest_summary(output)
-    subproc_wall = time.monotonic() - subproc_start
-    return file, rc, output, summary, subproc_wall
+        try:
+            output, _ = proc.communicate(timeout=file_timeout)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc, pgid=pgid)
+            try:
+                output, _ = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                output = "(file timeout exceeded; output unavailable)"
+            rc = 124  # de facto convention for "killed by timeout".
+            output = (
+                f"({file_timeout:.0f}s exceeded; "
+                f"process tree SIGKILL'd)\n{output}"
+            )
+        except BaseException:
+            # KeyboardInterrupt / runner crash — make sure no zombie
+            # grandchildren outlive us.
+            _kill_tree(proc, pgid=pgid)
+            raise
+        else:
+            # Happy path: pytest exited on its own. Kill the group anyway in
+            # case it left grandchildren behind; already-dead is a no-op.
+            _kill_tree(proc, pgid=pgid)
+
+            output +=  "\n"
+
+        if rc == 5:
+            # No tests collected — every test in the file was filtered out.
+            # Treat as a pass; surface info in a slightly distinct status
+            # so the operator can spot it.
+            rc = 0
+        summary = _parse_pytest_summary(output)
+        subproc_wall = time.monotonic() - subproc_start
+        return file, rc, output, summary, subproc_wall
+    finally:
+        # Runs on every path (normal return, timeout, KeyboardInterrupt).
+        # The tree is already SIGKILL'd by _kill_tree above, so nothing is
+        # still writing into tmp_home by the time we remove it.
+        shutil.rmtree(tmp_home, ignore_errors=True)
 
 
 def _parse_pytest_summary(output: str) -> dict[str, int]:

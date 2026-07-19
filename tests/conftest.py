@@ -21,7 +21,9 @@ test runner at ``scripts/run_tests.sh``.
 
 import asyncio
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -30,6 +32,108 @@ import pytest
 PROJECT_ROOT = Path(__file__).parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+
+# ── Fail-closed guard: a test run must never target the real ~/.hermes ──────
+#
+# Incident 2026-07-19: a 40-file pytest run rewrote model.default /
+# model.provider / model.base_url in the real ~/.hermes/config.yaml and
+# persisted 8 fake messages into the real ~/.hermes/state.db.
+#
+# Why the per-test HERMES_HOME fixture below did not stop it: several modules
+# snapshot ``get_hermes_home()`` into a module-level constant AT IMPORT TIME
+# (cli._hermes_home, hermes_state.DEFAULT_DB_PATH, tui_gateway.server
+# ._hermes_home, ...). Collection imports the test module — and with it those
+# modules — before any fixture runs, so the snapshots are already bound to the
+# real home by the time the fixture moves HERMES_HOME. A bare SessionDB() or
+# save_config_value() then writes the live install.
+#
+# HERMES_HOME therefore has to be correct BEFORE collection imports anything.
+# scripts/run_tests_parallel.py sets it per subprocess. This hook is the
+# safety net for a bare ``pytest tests/foo.py`` — a legitimate, common
+# workflow we deliberately do NOT want to forbid: instead of refusing, we
+# provision a throwaway home and carry on. We only hard-fail when the damage
+# is already unavoidable.
+
+_REAL_HERMES_HOME = Path(os.path.expanduser("~/.hermes")).resolve()
+
+# Importing any of these freezes a hermes-home-derived module-level constant.
+_HOME_FREEZING_MODULES = ("cli", "hermes_state", "tui_gateway.server")
+
+_provisioned_home: str | None = None
+
+
+def _is_within_real_hermes_home(path: Path) -> bool:
+    """Return True for the live install itself or any path below it."""
+    return path == _REAL_HERMES_HOME or _REAL_HERMES_HOME in path.parents
+
+
+def _pin_hermes_home_before_collection():
+    """Pin HERMES_HOME to a throwaway directory before collection.
+
+    Called from ``pytest_configure`` below -- which runs after conftest
+    import but before any test module is imported, i.e. exactly the window
+    where the import-time snapshots get taken. (This is a plain function,
+    not a second ``pytest_configure``: conftest.py already defines that hook
+    further down, and a duplicate definition would silently shadow one of
+    them.)
+
+    Two distinct cases, deliberately treated differently:
+
+    * HERMES_HOME explicitly names the real install -> hard refuse. That is
+      an unambiguous request to run tests against live data; silently
+      redirecting it would hide an operator mistake.
+    * HERMES_HOME unset (or unusable) -> provision a throwaway home and
+      carry on, so a bare ``pytest tests/foo.py`` keeps working.
+    """
+    global _provisioned_home
+
+    current = os.environ.get("HERMES_HOME", "").strip()
+    if current:
+        try:
+            resolved = Path(current).resolve()
+        except OSError:
+            resolved = None
+        if resolved is not None and _is_within_real_hermes_home(resolved):
+            raise pytest.UsageError(
+                "hermetic-test guard: HERMES_HOME is inside the real install "
+                f"({resolved}, live root {_REAL_HERMES_HOME}). Tests would write live config, "
+                "state.db and credentials. Unset it (a throwaway home is "
+                "provisioned automatically) or point it at a scratch dir."
+            )
+        if resolved is not None:
+            # Caller supplied a safe home before we were reached -- e.g.
+            # scripts/run_tests_parallel.py. Any module already imported
+            # froze against that safe home, so there is nothing to repair.
+            return
+
+    _provisioned_home = tempfile.mkdtemp(prefix="hermes-test-home-")
+    for sub in ("sessions", "cron", "memories", "skills", "logs"):
+        os.makedirs(os.path.join(_provisioned_home, sub), exist_ok=True)
+    # Prevent save_config_value() from falling back to the repository's
+    # cli-config.yaml when the throwaway home starts empty.
+    Path(_provisioned_home, "config.yaml").write_text("{}\n", encoding="utf-8")
+    os.environ["HERMES_HOME"] = _provisioned_home
+
+    # We may have arrived too late: with HERMES_HOME unset, any freezing
+    # module imported before this hook resolved get_hermes_home() to the
+    # real install, and its module-level constant is now bound there. No
+    # amount of env fixing can move it.
+    frozen = [m for m in _HOME_FREEZING_MODULES if m in sys.modules]
+    if frozen:
+        raise pytest.UsageError(
+            "hermetic-test guard: "
+            f"{', '.join(frozen)} was imported before HERMES_HOME was "
+            "pinned, so its module-level home snapshot is already bound to "
+            f"{_REAL_HERMES_HOME}. Running would write the real install. "
+            "Use scripts/run_tests.sh, or export HERMES_HOME to a throwaway "
+            "directory before invoking pytest."
+        )
+
+
+def pytest_unconfigure(config):
+    if _provisioned_home:
+        shutil.rmtree(_provisioned_home, ignore_errors=True)
 
 
 # ── Per-file process isolation ──────────────────────────────────────────────
@@ -358,6 +462,9 @@ def _hermetic_environment(tmp_path, monkeypatch):
     (fake_hermes_home / "cron").mkdir()
     (fake_hermes_home / "memories").mkdir()
     (fake_hermes_home / "skills").mkdir()
+    # Keep config writes inside the per-test home. Without this file,
+    # save_config_value() falls back to the repository's cli-config.yaml.
+    (fake_hermes_home / "config.yaml").write_text("{}\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(fake_hermes_home))
 
     # 4. Deterministic locale / timezone / hashseed. CI runs in UTC with
@@ -555,6 +662,10 @@ _LIVE_SYSTEM_GUARD_BYPASS_MARK = "live_system_guard_bypass"
 
 def pytest_configure(config):  # noqa: D401 — pytest hook
     """Register markers used by hermetic conftest."""
+    # Must run before collection imports any test module — see the
+    # fail-closed guard near the top of this file.
+    _pin_hermes_home_before_collection()
+
     config.addinivalue_line(
         "markers",
         f"{_LIVE_SYSTEM_GUARD_BYPASS_MARK}: bypass the live-system guard "
