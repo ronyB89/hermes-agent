@@ -790,14 +790,22 @@ def _normalize_workdir(workdir: Optional[str]) -> Optional[str]:
     return str(resolved)
 
 
-def _resolve_default_model_snapshot() -> Optional[str]:
-    """Resolve the global default model the same way the cron ticker does.
+def _resolve_default_model_snapshot(hermes_home: Optional[Path] = None) -> Optional[str]:
+    """Resolve the global default model for the #44585 drift guard.
 
-    Mirrors the unpinned-model resolution in ``cron/scheduler.py`` ``run_job``:
-    read ``config.yaml`` ``model.default`` (or the ``model`` alias / bare string
-    form), applying the managed-scope overlay and env expansion. Used by
-    ``create_job`` to snapshot the default model for unpinned jobs so a later
-    swap of the global default is detected at fire time (#44585).
+    Read ``config.yaml`` ``model.default`` (or the ``model`` alias / bare string
+    form), applying the managed-scope overlay and env expansion.
+
+    This is the SINGLE resolution chain for both ends of the guard: ``create_job``
+    calls it to snapshot the default for unpinned jobs, and ``cron/scheduler.py``
+    ``run_job`` calls it at fire time to detect a later swap of that default. Both
+    ends must stay on this one code path — resolving the model differently on
+    either side (notably skipping the managed overlay) reports phantom drift and
+    blocks legitimate jobs.
+
+    ``hermes_home`` lets the caller pin the home to read from; the scheduler
+    passes its own profile-aware resolution so both ends read the same config.
+    Defaults to the active profile home.
 
     Returns the resolved model string, or ``None`` if config is missing/empty
     or resolution fails (fail-open — caller treats ``None`` as "no snapshot").
@@ -806,7 +814,7 @@ def _resolve_default_model_snapshot() -> Optional[str]:
         import yaml
         from hermes_cli.config import _expand_env_vars
 
-        cfg_path = get_hermes_home() / "config.yaml"
+        cfg_path = (hermes_home or get_hermes_home()) / "config.yaml"
         if not cfg_path.exists():
             return None
         with cfg_path.open(encoding="utf-8") as f:

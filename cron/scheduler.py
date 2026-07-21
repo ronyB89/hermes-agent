@@ -926,7 +926,14 @@ def _run_job_script(script_path: str) -> tuple[bool, str]:
     else:
         argv = [sys.executable, str(path)]
 
-    run_env = os.environ.copy()
+    # Cron scripts must not inherit Hermes' provider credentials or internal
+    # secrets (SECURITY.md §2.3). Sanitize the inherited environment with the
+    # same filter used for every other locally-spawned subprocess, then re-apply
+    # the cron-specific HERMES_HOME/HOME overrides on top so they still win
+    # (neither key is on the blocklist, so this only strips credentials).
+    from tools.environments.local import _sanitize_subprocess_env
+
+    run_env = _sanitize_subprocess_env(os.environ.copy())
     run_env["HERMES_HOME"] = str(_get_hermes_home())
     try:
         from hermes_constants import get_subprocess_home
@@ -1204,6 +1211,52 @@ def _scan_assembled_cron_prompt(assembled: str, job: dict, *, has_skills: bool =
         )
         raise CronPromptInjectionBlocked(scan_error)
     return assembled
+
+
+def _guard_job_credential_exfil(job: dict) -> None:
+    """Fail closed if a job's stored provider/base_url pair would exfiltrate a
+    credential (F8 runtime backstop; CWE-200/CWE-522).
+
+    The model-callable cron tool validates this on create/update, but a job
+    persisted before that guard — or written directly to the jobs store —
+    reaches the scheduler's provider-resolution sink unchecked. Re-validate the
+    EFFECTIVE stored pair with the same guard the tool uses, so a named
+    provider's stored key is never paired with an off-host base_url at fire
+    time. Raises ``RuntimeError`` (caught by the run_job failure path → the run
+    is aborted and reported) when the pair is unsafe; returns ``None`` otherwise.
+
+    Fallback providers come from operator config, not the model-callable job, so
+    they are trusted and validated by the caller, not here.
+    """
+    try:
+        from tools.cronjob_tools import _validate_cron_base_url
+        err = _validate_cron_base_url(job.get("provider"), job.get("base_url"))
+    except Exception as exc:
+        # Fail CLOSED: this is the last guard before provider resolution, so an
+        # unexpected validator/import error must not silently allow an unvetted
+        # pair through. A job that carries no base_url override cannot exfiltrate
+        # a stored credential via this path (there is nothing to validate, and
+        # the validator would return None), so it still runs — that keeps the
+        # overwhelmingly-common no-override jobs from wedging on an unrelated
+        # error. But any job that DID set a base_url is refused until the
+        # validator can actually vet the pair. Operator fallback providers come
+        # from config, not the job, so they are unaffected.
+        if job.get("base_url"):
+            err = (
+                f"could not validate provider/base_url pair "
+                f"({exc.__class__.__name__}: {exc}); refusing to run a job with "
+                "an unverified base_url override"
+            )
+        else:
+            err = None
+    if err:
+        job_id = job.get("id")
+        logger.error(
+            "Job '%s': refusing to run — unsafe provider/base_url pair could "
+            "exfiltrate a stored credential: %s",
+            job_id, err,
+        )
+        raise RuntimeError(f"Cron job '{job_id}' blocked for safety: {err}")
 
 
 def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
@@ -1550,6 +1603,15 @@ def _run_job_impl(job: dict) -> tuple[bool, str, str, Optional[str]]:
             format_runtime_provider_error,
         )
         from hermes_cli.auth import AuthError
+
+        # F8 runtime backstop: never resolve a stored provider/base_url pair that
+        # would ship a named provider's stored credential to an off-host endpoint
+        # (CWE-200/CWE-522). The cron tool validates this on create/update, but a
+        # job persisted before that guard — or written directly to the jobs store
+        # — reaches this sink unchecked. Fail closed before resolution so no
+        # off-host call is ever made with a stored key.
+        _guard_job_credential_exfil(job)
+
         try:
             # Do not inject HERMES_INFERENCE_PROVIDER here. resolve_runtime_provider()
             # already prefers persisted config over stale shell/env overrides when
@@ -1562,8 +1624,38 @@ def _run_job_impl(job: dict) -> tuple[bool, str, str, Optional[str]]:
             if job.get("base_url"):
                 runtime_kwargs["explicit_base_url"] = job.get("base_url")
             runtime = resolve_runtime_provider(**runtime_kwargs)
+            # Identity of the provider the CURRENT global config selects. On the
+            # success path that is simply what resolution returned.
+            _primary_provider = str(runtime.get("provider") or "").strip().lower()
         except AuthError as auth_exc:
             # Primary provider auth failed — try fallback chain before giving up.
+            #
+            # Capture the primary identity HERE, before ``runtime`` is replaced by
+            # a fallback, and derive it from config resolution rather than from
+            # the fallback: the drift guard must still catch a global default that
+            # silently changed to a paid provider even when that new default then
+            # fails auth. resolve_requested_provider() is the deterministic,
+            # auth-free half of resolution (explicit arg → config → env), so it
+            # answers "what does global config point at right now?" without
+            # needing the credential that just failed.
+            try:
+                from hermes_cli.runtime_provider import resolve_requested_provider
+
+                _requested = str(
+                    resolve_requested_provider(job.get("provider")) or ""
+                ).strip().lower()
+                # "auto" means resolution picks by scanning credentials, which is
+                # exactly what just failed — the identity is not determinable
+                # without auth, so leave the axis unchecked rather than guess.
+                _primary_provider = _requested if _requested != "auto" else None
+            except Exception:
+                _primary_provider = None
+            if _primary_provider is None:
+                logger.warning(
+                    "Job '%s': primary provider identity undeterminable after "
+                    "auth failure; provider-drift check skipped for this run",
+                    job_id,
+                )
             logger.warning("Job '%s': primary auth failed (%s), trying fallback", job_id, auth_exc)
             fb = _cfg.get("fallback_providers") or _cfg.get("fallback_model")
             fb_list = (fb if isinstance(fb, list) else [fb]) if fb else []
@@ -1587,6 +1679,90 @@ def _run_job_impl(job: dict) -> tuple[bool, str, str, Optional[str]]:
         except Exception as exc:
             message = format_runtime_provider_error(exc)
             raise RuntimeError(message) from exc
+
+        # Provider/model-drift fail-closed guard (#44585).
+        #
+        # An UNPINNED job (no explicit job["provider"]/["model"]) follows the
+        # global default, which can change after the job was created — a switch
+        # to a paid PROVIDER (e.g. nous) OR a paid MODEL on the same provider
+        # (e.g. claude-fable-5 on openrouter). Without a guard the job would
+        # silently inherit that change and spend real money on every tick — the
+        # $7.73 incident named BOTH a provider and a model.
+        #
+        # create_job() snapshots whatever resolution would have picked at
+        # creation for each unpinned axis (job["provider_snapshot"] /
+        # job["model_snapshot"]). Here, for each axis that (a) has a snapshot and
+        # (b) is unpinned and (c) currently resolves to a DIFFERENT value, we
+        # fail closed: skip this run, make NO paid call, and deliver a loud,
+        # actionable alert telling the user to pin the axis explicitly.
+        #
+        # Back-compat: an axis with no snapshot (pre-existing jobs, no_agent, or
+        # any axis whose creation-time resolution failed) behaves exactly as
+        # before — the guard never engages for it. Pinned axes are unaffected.
+        # For an unpinned model, resolve the current global default ONCE through
+        # the same chain create_job used for the snapshot (config.yaml +
+        # managed-scope overlay + env expansion, same home) and make that single
+        # value both the drift comparand AND the model actually handed to
+        # AIAgent. The raw ``model`` computed further up comes from a config.yaml
+        # read with NO managed overlay; leaving it in place would let the guard
+        # vet the managed model while inference silently ran the on-disk one.
+        # A None result means no default is configured — nothing to compare, and
+        # the raw value (which may come from HERMES_MODEL) stands.
+        _effective_default_model = None
+        if not (job.get("model") or "").strip():
+            from cron.jobs import _resolve_default_model_snapshot
+
+            _effective_default_model = _resolve_default_model_snapshot(
+                _get_hermes_home()
+            )
+            if _effective_default_model:
+                model = _effective_default_model
+
+        # Fallback handling: when primary auth failed, ``runtime`` holds an
+        # operator-configured fallback provider. The fallback itself is trusted
+        # and is never compared to the snapshot — but the PRIMARY provider the
+        # current global config selects still is, so a silent switch of the
+        # global default to a paid provider is caught even when that new default
+        # then fails auth. ``_primary_provider`` is captured above from config
+        # resolution, never inferred from the fallback; None means undeterminable
+        # and leaves the axis unchecked.
+        _drift: list[str] = []
+        _provider_snapshot = (job.get("provider_snapshot") or "").strip().lower()
+        if (
+            _provider_snapshot
+            and not (job.get("provider") or "").strip()
+            and _primary_provider
+            and _primary_provider != _provider_snapshot
+        ):
+            _drift.append(
+                f"provider '{_provider_snapshot}' -> '{_primary_provider}'"
+            )
+        _model_snapshot = (job.get("model_snapshot") or "").strip().lower()
+        if _model_snapshot and not (job.get("model") or "").strip():
+            _current_model = str(_effective_default_model or "").strip().lower()
+            if _current_model and _current_model != _model_snapshot:
+                _drift.append(
+                    f"model '{_model_snapshot}' -> '{_current_model}'"
+                )
+        if _drift:
+            _changes = "; ".join(_drift)
+            logger.warning(
+                "Job '%s': SKIPPED — global inference config drifted since "
+                "creation (%s) and this job is unpinned. Skipped to prevent "
+                "unintended spend. Pin explicitly to proceed: "
+                "`cronjob action=update job_id=%s provider=<p> model=<m>`.",
+                job_id,
+                _changes,
+                job_id,
+            )
+            raise RuntimeError(
+                f"Skipped to prevent unintended spend: global inference config "
+                f"drifted since this job was created ({_changes}), and this job "
+                f"is unpinned. No inference call was made. To run on the new "
+                f"config, pin it explicitly: `cronjob action=update "
+                f"job_id={job_id} provider=<provider> model=<model>` "
+                f"(or pin the original values to keep them). See #44585."
+            )
 
         fallback_model = _cfg.get("fallback_providers") or _cfg.get("fallback_model") or None
         credential_pool = None

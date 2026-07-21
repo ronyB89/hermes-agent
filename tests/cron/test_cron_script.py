@@ -171,6 +171,29 @@ class TestRunJobScript:
         assert success is True
         assert output == "ABSENT"
 
+    def test_script_env_sanitizer_preserves_hermes_home(self, cron_env):
+        """The env sanitizer must not strip the cron HERMES_HOME override.
+
+        Sanitization filters the inherited env against a large blocklist; this
+        pins that HERMES_HOME still reaches the child, so cron scripts keep
+        resolving against the scheduler's Hermes home.
+        """
+        from cron.scheduler import _run_job_script
+
+        script = cron_env / "scripts" / "home_probe.py"
+        script.write_text(
+            textwrap.dedent(
+                """\
+                import os
+                print(os.environ.get("HERMES_HOME") or "<MISSING>")
+                """
+            )
+        )
+
+        success, output = _run_job_script("home_probe.py")
+        assert success is True
+        assert output == str(cron_env)
+
     def test_script_empty_output(self, cron_env):
         from cron.scheduler import _run_job_script
 

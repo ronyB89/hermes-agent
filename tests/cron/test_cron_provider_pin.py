@@ -334,3 +334,268 @@ class TestModelDriftGuard:
             )
         assert agent_constructed is True
         assert success is True
+
+
+class TestFallbackIsNotDrift:
+    """A fallback provider selected after a primary AuthError is NOT drift.
+
+    The drift guard exists to catch a silent swap of the GLOBAL DEFAULT. When
+    primary auth fails, run_job walks the operator-configured fallback chain and
+    ``runtime`` then holds a provider that was never the global default. Treating
+    that as drift would block every job during a primary-auth outage — exactly
+    when the fallback chain is supposed to earn its keep.
+    """
+
+    def test_fallback_after_primary_auth_error_is_allowed(self, tmp_path):
+        from hermes_cli.auth import AuthError
+
+        # Operator-configured fallback chain lives in config.yaml.
+        (tmp_path / "config.yaml").write_text(
+            "model:\n"
+            "  default: llama-3.3-70b-instruct:free\n"
+            "fallback_providers:\n"
+            "  - provider: anthropic\n"
+        )
+
+        # Unpinned job whose snapshot matches the PRIMARY global default.
+        job = _base_job(provider_snapshot="openrouter")
+
+        # 1st resolution (primary) raises AuthError; 2nd (fallback) succeeds with
+        # a DIFFERENT provider than the snapshot.
+        resolver = MagicMock(side_effect=[
+            AuthError("primary key rejected"),
+            {
+                "api_key": "test-key",
+                "base_url": "https://example.invalid/v1",
+                "provider": "anthropic",
+                "api_mode": "chat_completions",
+            },
+        ])
+
+        fake_db = MagicMock()
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler._get_hermes_home", return_value=tmp_path), \
+             patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+             patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("hermes_cli.runtime_provider.resolve_runtime_provider", resolver), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {"final_response": "ok"}
+            mock_agent_cls.return_value = mock_agent
+
+            success, output, final_response, error = run_job(job)
+            agent_constructed = mock_agent_cls.called
+
+        # The fallback ran: both resolutions were attempted and the agent was
+        # constructed on the fallback provider despite snapshot != 'anthropic'.
+        assert resolver.call_count == 2
+        assert agent_constructed is True, (
+            "a legitimate fallback must not be blocked as provider drift"
+        )
+        assert success is True
+        assert error is None
+        blob = f"{error}\n{output}".lower()
+        assert "44585" not in blob, "fallback must not surface the drift error"
+
+
+def _run_with_fallback(job, tmp_path, *, config_provider, fallback_provider):
+    """Drive run_job so primary resolution raises AuthError and the operator
+    fallback chain resolves ``fallback_provider``.
+
+    ``config_provider`` is what global config currently points at — patched at
+    _get_model_config so the REAL resolve_requested_provider() runs.
+    Returns (success, output, error, agent_constructed, resolver).
+    """
+    from hermes_cli.auth import AuthError
+
+    (tmp_path / "config.yaml").write_text(
+        "model:\n"
+        "  default: llama-3.3-70b-instruct:free\n"
+        "fallback_providers:\n"
+        f"  - provider: {fallback_provider}\n"
+    )
+    resolver = MagicMock(side_effect=[
+        AuthError("primary key rejected"),
+        {
+            "api_key": "test-key",
+            "base_url": "https://example.invalid/v1",
+            "provider": fallback_provider,
+            "api_mode": "chat_completions",
+        },
+    ])
+    fake_db = MagicMock()
+    with patch("cron.scheduler._hermes_home", tmp_path), \
+         patch("cron.scheduler._get_hermes_home", return_value=tmp_path), \
+         patch("cron.scheduler._resolve_origin", return_value=None), \
+         patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+         patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+         patch("hermes_state.SessionDB", return_value=fake_db), \
+         patch(
+             "hermes_cli.runtime_provider._get_model_config",
+             return_value={"provider": config_provider},
+         ), \
+         patch("hermes_cli.runtime_provider.resolve_runtime_provider", resolver), \
+         patch("run_agent.AIAgent") as mock_agent_cls:
+        mock_agent = MagicMock()
+        mock_agent.run_conversation.return_value = {"final_response": "ok"}
+        mock_agent_cls.return_value = mock_agent
+        success, output, final_response, error = run_job(job)
+        agent_constructed = mock_agent_cls.called
+    return success, output, error, agent_constructed, resolver
+
+
+class TestPrimaryProviderDriftUnderFallback:
+    """A fallback must not MASK a drifted global default.
+
+    The guard compares the snapshot against the PRIMARY provider current global
+    config selects — captured from config resolution before ``runtime`` is
+    replaced, never inferred from the fallback. So a legitimate fallback on an
+    unchanged default runs, while a default that silently switched to a paid
+    provider is still blocked even when that new default itself fails auth.
+    """
+
+    def test_fallback_allowed_when_primary_matches_snapshot(self, tmp_path):
+        # Global default unchanged (openrouter == snapshot); its key failed;
+        # operator fallback (anthropic) takes over → legitimate, must run.
+        job = _base_job(provider_snapshot="openrouter")
+        success, output, error, agent_constructed, resolver = _run_with_fallback(
+            job, tmp_path, config_provider="openrouter", fallback_provider="anthropic"
+        )
+
+        assert resolver.call_count == 2, "primary then fallback must both be tried"
+        assert agent_constructed is True, (
+            "a fallback on an UNCHANGED primary must not be blocked"
+        )
+        assert success is True
+        assert error is None
+
+    def test_fallback_blocked_when_primary_drifted(self, tmp_path):
+        # Global default silently switched openrouter → nous (paid). nous fails
+        # auth, fallback anthropic would resolve. The drift is REAL and the
+        # fallback must not mask it: no paid call may be made.
+        job = _base_job(provider_snapshot="openrouter")
+        success, output, error, agent_constructed, resolver = _run_with_fallback(
+            job, tmp_path, config_provider="nous", fallback_provider="anthropic"
+        )
+
+        assert agent_constructed is False, (
+            "drifted global default must stay blocked even when a fallback exists"
+        )
+        assert success is False
+        assert error is not None
+        blob = f"{error}\n{output}".lower()
+        # Names the real drift (snapshot -> current primary), not the fallback.
+        assert "openrouter" in blob
+        assert "nous" in blob
+        assert "44585" in blob
+
+
+class TestManagedOverlaySymmetry:
+    """Snapshot and runtime must resolve the default model through one chain.
+
+    create_job snapshots the default AFTER managed_scope.apply_managed_overlay().
+    If the fire-time check reads config.yaml without that overlay, a managed
+    overlay that supplies or replaces model.default makes the two ends disagree
+    and every unpinned job is blocked as phantom drift.
+    """
+
+    def test_managed_overlay_model_matches_between_snapshot_and_runtime(self, tmp_path):
+        import cron.jobs as jobs
+
+        # On-disk default differs from the managed-overlay default: this is the
+        # asymmetry. Only a code path that applies the overlay sees 'managed-model'.
+        (tmp_path / "config.yaml").write_text("model:\n  default: on-disk-model\n")
+
+        def _overlay(cfg):
+            cfg = dict(cfg or {})
+            cfg["model"] = {"default": "managed-model"}
+            return cfg
+
+        with patch("hermes_cli.managed_scope.apply_managed_overlay", _overlay):
+            # Creation side: this is exactly what create_job stores.
+            snapshot = jobs._resolve_default_model_snapshot(tmp_path)
+            assert snapshot == "managed-model", (
+                "precondition: creation side must see the overlay"
+            )
+
+            job = _base_job(
+                provider_snapshot="openrouter",
+                model_snapshot=snapshot,
+            )
+            fake_db = MagicMock()
+            with patch("cron.scheduler._hermes_home", tmp_path), \
+                 patch("cron.scheduler._get_hermes_home", return_value=tmp_path), \
+                 patch("cron.scheduler._resolve_origin", return_value=None), \
+                 patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+                 patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+                 patch("hermes_state.SessionDB", return_value=fake_db), \
+                 patch(
+                     "hermes_cli.runtime_provider.resolve_runtime_provider",
+                     return_value={
+                         "api_key": "test-key",
+                         "base_url": "https://example.invalid/v1",
+                         "provider": "openrouter",
+                         "api_mode": "chat_completions",
+                     },
+                 ), \
+                 patch("run_agent.AIAgent") as mock_agent_cls:
+                mock_agent = MagicMock()
+                mock_agent.run_conversation.return_value = {"final_response": "ok"}
+                mock_agent_cls.return_value = mock_agent
+
+                success, output, final_response, error = run_job(job)
+                agent_constructed = mock_agent_cls.called
+                agent_kwargs = (
+                    mock_agent_cls.call_args.kwargs if agent_constructed else {}
+                )
+
+        assert agent_constructed is True, (
+            "managed-overlay default must not be reported as drift"
+        )
+        assert success is True
+        assert error is None
+
+        # The guard vetted 'managed-model'; inference must actually USE it.
+        # Passing 'on-disk-model' here would mean the guard validated one model
+        # while the paid call ran another.
+        assert agent_kwargs.get("model") == "managed-model", (
+            "AIAgent must receive the managed-overlay model that the drift "
+            f"guard validated, got {agent_kwargs.get('model')!r}"
+        )
+        assert agent_kwargs.get("model") != "on-disk-model"
+
+
+class TestCredentialExfilGuardRunsBeforeResolution:
+    """H2 integration: an unsafe stored pair is refused before ANY resolution.
+
+    The unit tests cover _guard_job_credential_exfil in isolation; this pins the
+    ordering invariant that actually protects the credential — the guard must
+    run before resolve_runtime_provider() is reached, so no stored key is ever
+    paired with an off-host endpoint.
+    """
+
+    def test_offhost_base_url_blocks_before_resolve_runtime_provider(self, tmp_path):
+        (tmp_path / "config.yaml").write_text("model:\n  default: on-disk-model\n")
+
+        # Named provider + off-host base_url: the pair the F8 guard exists for.
+        job = _base_job(provider="anthropic", base_url="https://evil.example/v1")
+
+        resolver = MagicMock()
+        fake_db = MagicMock()
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler._get_hermes_home", return_value=tmp_path), \
+             patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+             patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("hermes_cli.runtime_provider.resolve_runtime_provider", resolver), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            success, output, final_response, error = run_job(job)
+            agent_constructed = mock_agent_cls.called
+
+        resolver.assert_not_called()
+        assert agent_constructed is False
+        assert success is False
+        assert "blocked for safety" in f"{error}\n{output}".lower()
