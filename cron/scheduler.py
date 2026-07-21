@@ -17,6 +17,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from contextlib import contextmanager
 
 # fcntl is Unix-only; on Windows use msvcrt for file locking
@@ -29,7 +30,7 @@ except ImportError:
     except ImportError:
         msvcrt = None
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, NamedTuple, Optional
 
 # Add parent directory to path for imports BEFORE repo-level imports.
 # Without this, standalone invocations (e.g. after `hermes update` reloads
@@ -170,8 +171,105 @@ def _get_lock_paths() -> tuple[Path, Path]:
     return lock_dir, lock_dir / ".tick.lock"
 
 
+class _JobRuntimeContext(NamedTuple):
+    """A job's resolved execution context — computed ONCE, then consumed.
+
+    ``profile`` is the normalized profile name, or None when the job runs under
+    the scheduler default (none declared, or one that no longer resolves).
+    ``home`` is the Hermes home the job actually runs under.
+
+    This is deliberately a value, not a lookup: the secret scope and the
+    execution context both consume THIS instance rather than each asking the
+    profile store the same question. Two lookups of a mutable store are two
+    answers waiting to disagree — a profile can be created, moved, or deleted
+    between them, and the failure mode (job runs under one home with another
+    home's credentials) is silent.
+    """
+
+    profile: Optional[str]
+    home: Path
+
+
+def _resolve_job_runtime_context(
+    job_id: str, profile: Optional[str]
+) -> _JobRuntimeContext:
+    """Resolve a job's effective execution context. Call this exactly once per run.
+
+    The single resolution point for "which Hermes home does this job run under".
+    ``run_one_job`` calls it and hands the result to both the secret scope and
+    ``run_job``; ``_job_profile_context`` calls it only for direct/legacy
+    callers of ``run_job`` that have no pre-resolved context.
+
+    Falls back to the scheduler default — with a warning — when the declared
+    profile no longer resolves, and silently when none is declared.
+    """
+    raw_profile = str(profile or "").strip()
+    if not raw_profile:
+        return _JobRuntimeContext(None, _get_hermes_home())
+
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+
+    normalized_profile = normalize_profile_name(raw_profile)
+    try:
+        return _JobRuntimeContext(
+            normalized_profile,
+            Path(resolve_profile_env(normalized_profile)).resolve(),
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        logger.warning(
+            "Job '%s': configured profile %r no longer valid (%s) — "
+            "falling back to scheduler default",
+            job_id, raw_profile, exc,
+        )
+        return _JobRuntimeContext(None, _get_hermes_home())
+
+
+# Serializes the window in which a job mutates PROCESS-GLOBAL runtime state:
+# ``_job_profile_context`` swaps the module-global ``_hermes_home`` and
+# snapshots/restores ``os.environ``, and a workdir job rewrites
+# ``os.environ["TERMINAL_CWD"]``. ``tick`` already partitions such jobs onto a
+# sequential pass, but that guarantee lived in the wrong place: an external
+# provider's ``fire_due`` calls ``run_one_job`` directly, so two fires can
+# overlap in-process with no tick involved. The guard therefore belongs to the
+# shared body, alongside the mutation it protects.
+#
+# Held by EVERY run_one_job around the execution zone, not only by the mutating
+# job. A profile/workdir job MUTATES ``_hermes_home`` / ``os.environ`` /
+# ``TERMINAL_CWD``; a plain job READS the same globals inside its own run_job.
+# A reader that skips the lock can observe another job's half-installed
+# override, so the plain job must hold the lock too — a lock only one side takes
+# guards nothing. This serializes the run_job execution zone across all cron
+# firing; the cheap, parallel-friendly work (save/deliver/mark/teardown) stays
+# outside it. Correctness over the cron pool's parallelism on this path — an
+# external fire_due has no tick partition to fall back on.
+#
+# A plain Lock, not an RLock: ``run_one_job`` is never nested inside itself and
+# ``run_job`` acquires no locks of its own, so there is no re-entrant
+# acquisition to support. It is also the only lock held across ``run_job``, so
+# there is no acquisition order to get wrong and no deadlock to reason about.
+_GLOBAL_RUNTIME_MUTATION_LOCK = threading.Lock()
+
+
 @contextmanager
-def _job_profile_context(job_id: str, profile: Optional[str]):
+def _process_global_guard():
+    """Serialize the run_job execution zone across all cron firing paths.
+
+    Every ``run_one_job`` holds this around ``run_job`` — both the jobs that
+    mutate process-global runtime state (profile/workdir) and the plain jobs
+    that merely read it — so no run_job ever observes another's half-applied
+    override.
+    """
+    with _GLOBAL_RUNTIME_MUTATION_LOCK:
+        yield
+
+
+@contextmanager
+def _job_profile_context(
+    job_id: str,
+    profile: Optional[str],
+    *,
+    resolved: Optional[_JobRuntimeContext] = None,
+):
     """Temporarily run a job under a specific Hermes profile.
 
     Cron jobs are stored and scheduled by the profile running the scheduler, but
@@ -186,29 +284,25 @@ def _job_profile_context(job_id: str, profile: Optional[str]):
     environment on exit. tick() runs profile jobs sequentially to keep that
     temporary mutation isolated from other scheduled jobs.
     """
-    raw_profile = str(profile or "").strip()
-    if not raw_profile:
+    # Consume the caller's already-resolved context when there is one, so the
+    # home installed here is by construction the one the secret scope was built
+    # from. Resolve only for direct/legacy callers of run_job.
+    ctx = resolved if resolved is not None else _resolve_job_runtime_context(
+        job_id, profile
+    )
+    if ctx.profile is None:
+        # No profile declared, or it no longer resolves — run under the
+        # scheduler default (the resolver has already warned in the latter case).
         yield None
         return
+
+    normalized_profile, profile_home = ctx.profile, ctx.home
 
     global _hermes_home
     prior_override = _hermes_home
     env_snapshot = os.environ.copy()
 
-    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-
-    normalized_profile = normalize_profile_name(raw_profile)
-    try:
-        profile_home = Path(resolve_profile_env(normalized_profile)).resolve()
-    except (FileNotFoundError, ValueError) as exc:
-        logger.warning(
-            "Job '%s': configured profile %r no longer valid (%s) — "
-            "falling back to scheduler default",
-            job_id, raw_profile, exc,
-        )
-        yield None
-        return
 
     override_token = None
     try:
@@ -1259,17 +1353,41 @@ def _guard_job_credential_exfil(job: dict) -> None:
         raise RuntimeError(f"Cron job '{job_id}' blocked for safety: {err}")
 
 
-def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
-    """Execute a single cron job, applying any per-job profile override."""
+def run_job(
+    job: dict,
+    *,
+    defer_agent_teardown: Optional[list] = None,
+    runtime_context: Optional[_JobRuntimeContext] = None,
+) -> tuple[bool, str, str, Optional[str]]:
+    """Execute a single cron job, applying any per-job profile override.
+
+    ``runtime_context``: an already-resolved ``_JobRuntimeContext``. Callers
+    that must align something else with the job's home — ``run_one_job`` builds
+    the secret scope from it — resolve once and pass the result here instead of
+    letting this function resolve a second time. Optional and internal: every
+    existing caller omits it and gets the historical self-resolving behavior.
+
+    ``defer_agent_teardown``: when a caller passes a list, ``run_job`` skips the
+    agent's async-resource teardown (``agent.close()`` +
+    ``cleanup_stale_async_clients()``) in its ``finally`` block and instead
+    appends the live agent to that list. The caller is then responsible for
+    calling ``_teardown_cron_agent(agent, job_id)`` AFTER it has delivered the
+    result. This closes the ordering window in #58720 where delivery ran against
+    a torn-down async client (defense-in-depth alongside the
+    interpreter-shutdown guard). When ``None`` (the default) teardown happens
+    inline as before, so the CLI/legacy single-shot path is unchanged.
+    """
     job_id = job["id"]
-    with _job_profile_context(job_id, job.get("profile")):
-        return _run_job_impl(job)
+    with _job_profile_context(job_id, job.get("profile"), resolved=runtime_context):
+        return _run_job_impl(job, defer_agent_teardown=defer_agent_teardown)
 
 
-def _run_job_impl(job: dict) -> tuple[bool, str, str, Optional[str]]:
+def _run_job_impl(
+    job: dict, *, defer_agent_teardown: Optional[list] = None
+) -> tuple[bool, str, str, Optional[str]]:
     """
     Execute a single cron job.
-    
+
     Returns:
         Tuple of (success, full_output_doc, final_response, error_message)
     """
@@ -2019,20 +2137,40 @@ def _run_job_impl(job: dict) -> tuple[bool, str, str, Optional[str]]:
         # main OpenAI/httpx client held by this ephemeral cron agent. Without
         # this, a gateway that ticks cron every N minutes leaks fds per job
         # until it hits EMFILE (#10200 / "too many open files").
-        try:
+        #
+        # When the caller opted to defer teardown (passed a list), hand the live
+        # agent back instead of closing it here — delivery must run against a
+        # live async client, and the caller tears down afterwards (#58720).
+        if defer_agent_teardown is not None:
             if agent is not None:
-                agent.close()
-        except (Exception, KeyboardInterrupt) as e:
-            logger.debug("Job '%s': failed to close agent resources: %s", job_id, e)
-        # Each cron run spins up a short-lived worker thread whose event loop
-        # dies as soon as the ``ThreadPoolExecutor`` shuts down. Any async
-        # httpx clients cached under that loop are now unusable — reap them
-        # so their transports don't accumulate in the process-global cache.
-        try:
-            from agent.auxiliary_client import cleanup_stale_async_clients
-            cleanup_stale_async_clients()
-        except Exception as e:
-            logger.debug("Job '%s': failed to reap stale auxiliary clients: %s", job_id, e)
+                defer_agent_teardown.append(agent)
+        else:
+            _teardown_cron_agent(agent, job_id)
+
+
+def _teardown_cron_agent(agent, job_id: str) -> None:
+    """Release an ephemeral cron agent's async resources.
+
+    Split out of ``run_job``'s ``finally`` so a caller that defers teardown
+    (to deliver first — #58720) can invoke the identical cleanup AFTER delivery.
+    Closes the agent (subprocesses, sandboxes, browser daemons, OpenAI/httpx
+    client) and reaps stale async clients whose loop has since closed. Idempotent
+    and independently guarded, matching the original inline behavior.
+    """
+    try:
+        if agent is not None:
+            agent.close()
+    except (Exception, KeyboardInterrupt) as e:
+        logger.debug("Job '%s': failed to close agent resources: %s", job_id, e)
+    # Each cron run spins up a short-lived worker thread whose event loop
+    # dies as soon as the ``ThreadPoolExecutor`` shuts down. Any async
+    # httpx clients cached under that loop are now unusable — reap them
+    # so their transports don't accumulate in the process-global cache.
+    try:
+        from agent.auxiliary_client import cleanup_stale_async_clients
+        cleanup_stale_async_clients()
+    except Exception as e:
+        logger.debug("Job '%s': failed to reap stale auxiliary clients: %s", job_id, e)
 
 
 # =============================================================================
@@ -3498,6 +3636,208 @@ def _maybe_trigger_investigation(
         )
 
 
+def _archive_recovered_jobs(job_ids: "List[str]") -> None:
+    """Close out investigations for jobs that are healthy again.
+
+    Archives still-investigating records for the given jobs and posts a closing
+    note to each one's forum thread (otherwise the "investigation ouverte"
+    placeholder dangles forever). Shared by both firing paths: ``tick`` calls it
+    once with the batch that genuinely succeeded, and ``run_one_job`` calls it
+    per job when no batch collector was supplied — so a job that recovers via an
+    external provider's ``fire_due`` closes its investigation exactly like one
+    that recovers on the built-in ticker.
+
+    Callers must pass jobs that genuinely SUCCEEDED, never merely "processed":
+    archiving on the processed flag would close investigations for jobs that
+    just failed. Never raises — a bookkeeping failure must not affect firing.
+    """
+    if not job_ids:
+        return
+    try:
+        from cron.investigations import (
+            auto_archive_recovered_jobs,
+            load_investigations as _load_invs,
+        )
+        _ids = set(job_ids)
+        # Snapshot the in-flight investigations BEFORE archiving: those are the
+        # ones transitioning to archived/job_recovered, whose dedicated forum
+        # thread should get the closing note.
+        _recovered_inv_ids = [
+            _i["id"] for _i in _load_invs()
+            if _i.get("job_id") in _ids and _i.get("status") == "investigating"
+        ]
+        auto_archive_recovered_jobs(list(_ids))
+        for _rid in _recovered_inv_ids:
+            _post_investigation_recovery_note(_rid)
+    except Exception as _ae:
+        logger.debug("auto_archive_recovered_jobs failed (non-fatal): %s", _ae)
+
+
+def run_one_job(
+    job: dict,
+    *,
+    adapters=None,
+    loop=None,
+    verbose: bool = False,
+    on_success: Optional[Callable[[str], None]] = None,
+    archive_recovery: bool = False,
+) -> bool:
+    """Run ONE due job end-to-end: execute → save output → deliver → mark.
+
+    This is the shared firing body extracted from ``tick``'s per-job closure so
+    that BOTH the built-in ticker and an external provider's ``fire_due`` (e.g.
+    Chronos) run the identical sequence — no duplicated correctness.
+
+    It does NOT decide whether the job is due, claim it, or compute the next
+    run — those are the caller's concern (``tick`` advances ``next_run_at``
+    under the file lock before dispatch; an external provider claims via the
+    store CAS in ``fire_due``). This function only fires the given job once.
+
+    Recovery-archiving of a job's open investigation is opt-in and mutually
+    exclusive between two mechanisms:
+
+    - ``on_success``: a per-success callback. ``tick`` passes one so it can
+      collect the tick's recovered jobs and archive them ONCE per tick (batch)
+      after every job has run — never per job mid-tick.
+    - ``archive_recovery``: when True and no ``on_success`` is given, this
+      function archives the single job's investigation itself. A scheduled fire
+      (an external provider's ``fire_due``) sets this so recovery closes exactly
+      as it would on the built-in ticker.
+
+    A standalone MANUAL run (``tools/cronjob_tools._execute_job_now``) passes
+    NEITHER, so it never archives — running a job by hand to inspect it must not
+    silently close an open incident. Both mechanisms key off REAL success, never
+    the return value, which means "processed without crashing the scheduler" and
+    is True even for a job that itself failed (failure is recorded via
+    ``mark_job_run``). Returns False only if processing raised.
+    """
+    try:
+        # Run the job under the profile's secret scope. get_secret() fails
+        # closed outside a scope once profile isolation is in play (multiple
+        # gateway profiles / room→profile multiplexing), and cron fires from
+        # the ticker thread where no per-turn scope is installed — so
+        # resolve_runtime_provider() raised UnscopedSecretError before model
+        # selection, breaking every cron job. Mirrors the per-turn pattern in
+        # gateway/run.py (_profile_runtime_scope).
+        from agent.secret_scope import (
+            build_profile_secret_scope,
+            reset_secret_scope,
+            set_secret_scope,
+        )
+
+        # Resolve the job's execution context ONCE, here, and hand that same
+        # value to both consumers below. run_job enters
+        # _job_profile_context(job['profile']) internally, so resolving from
+        # _get_hermes_home() here would wrap a profile:X job in the
+        # scheduler-DEFAULT profile's secrets — wrong account, wrong key, and no
+        # error to show for it. Resolving twice would merely narrow that window
+        # rather than close it: the profile store can change between the two
+        # lookups. One resolution, two consumers, no window.
+        _ctx = _resolve_job_runtime_context(job["id"], job.get("profile"))
+
+        _scope_token = set_secret_scope(build_profile_secret_scope(_ctx.home))
+        # Defer the cron agent's async-resource teardown until AFTER delivery.
+        # run_job normally closes the agent (and reaps stale async clients) in
+        # its finally block; doing that before _deliver_result runs means the
+        # live send races a torn-down async client (#58720). Passing a holder
+        # list makes run_job hand the agent back instead, and we tear it down
+        # below once delivery is done. Defense-in-depth alongside the
+        # interpreter-shutdown guard in _deliver_result.
+        _deferred_agents: list = []
+        # Only profile jobs carry a pre-resolved context: a job without one has
+        # nothing to resolve, so there is no second lookup to eliminate and
+        # every existing caller/fake of run_job keeps its exact signature.
+        _run_kwargs = {"defer_agent_teardown": _deferred_agents}
+        if _ctx.profile is not None:
+            _run_kwargs["runtime_context"] = _ctx
+        try:
+            # Serialize the run_job execution zone across ALL firing paths: a
+            # profile/workdir job mutates _hermes_home/os.environ/TERMINAL_CWD
+            # while a plain job reads them, and tick's sequential partition
+            # doesn't cover an external fire_due reaching run_job through here.
+            with _process_global_guard():
+                success, output, final_response, error = run_job(job, **_run_kwargs)
+        except BaseException:
+            # run_job's finally still hands back the agent when it raises; tear
+            # it down here so a failed run never leaks its async resources
+            # (#10200), then re-raise into the outer handler. BaseException
+            # (not just Exception) so a KeyboardInterrupt/SystemExit mid-run
+            # still triggers teardown before propagating.
+            for _deferred_agent in _deferred_agents:
+                _teardown_cron_agent(_deferred_agent, job["id"])
+            raise
+        finally:
+            reset_secret_scope(_scope_token)
+
+        # Everything from here through delivery runs with the agent still live
+        # (deferred teardown). Wrap it ALL in a try/finally so that if any step
+        # between run_job returning and delivery — save_job_output, the [SILENT]
+        # / empty-response computation, or _deliver_result itself — raises, the
+        # deferred agent is still torn down. Otherwise the outer `except` would
+        # swallow the error and leak the agent's subprocesses/clients (#10200).
+        delivery_error = None
+        try:
+            output_file = save_job_output(job["id"], output)
+            if verbose:
+                logger.info("Output saved to: %s", output_file)
+
+            # Deliver the final response to the origin/target chat.
+            # If the agent responded with [SILENT], skip delivery (but
+            # output is already saved above).  Failed jobs always deliver.
+            deliver_content = final_response if success else f"⚠️ Cron job '{job.get('name', job['id'])}' failed:\n{error}"
+            # Treat whitespace-only final responses the same as empty
+            # responses: do not deliver a blank message, and let the
+            # empty-response guard below mark the run as a soft failure.
+            should_deliver = bool(deliver_content.strip())
+            if should_deliver and success and SILENT_MARKER in deliver_content.strip().upper():
+                logger.info("Job '%s': agent returned %s — skipping delivery", job["id"], SILENT_MARKER)
+                should_deliver = False
+
+            if should_deliver:
+                try:
+                    delivery_error = _deliver_result(job, deliver_content, adapters=adapters, loop=loop)
+                except Exception as de:
+                    delivery_error = str(de)
+                    logger.error("Delivery failed for job %s: %s", job["id"], de)
+        finally:
+            # Tear down the deferred agent(s) now that save + delivery have run
+            # (or raised). Must happen on every path so cron agents never leak
+            # their subprocesses/clients (#10200).
+            for _deferred_agent in _deferred_agents:
+                _teardown_cron_agent(_deferred_agent, job["id"])
+
+        # Treat empty final_response as a soft failure so last_status
+        # is not "ok" — the agent ran but produced nothing useful.
+        # (issue #8585)
+        if success and not final_response.strip():
+            success = False
+            error = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
+
+        mark_job_run(job["id"], success, error, delivery_error=delivery_error)
+        if success:
+            if on_success is not None:
+                # Batch caller (tick): collect now, archive once per tick.
+                on_success(job["id"])
+            elif archive_recovery:
+                # Scheduled standalone fire (an external provider's fire_due):
+                # close this job's investigation, exactly as the built-in ticker
+                # would. A manual run passes neither and skips this entirely.
+                _archive_recovered_jobs([job["id"]])
+        else:
+            _maybe_trigger_investigation(
+                job, error or "", output, adapters=adapters, loop=loop
+            )
+        return True
+
+    except Exception as e:
+        logger.error("Error processing job %s: %s", job['id'], e)
+        mark_job_run(job["id"], False, str(e))
+        _maybe_trigger_investigation(
+            job, str(e), "", adapters=adapters, loop=loop
+        )
+        return False
+
+
 def tick(verbose: bool = True, adapters=None, loop=None) -> int:
     """
     Check and run all due jobs.
@@ -3583,59 +3923,23 @@ def tick(verbose: bool = True, adapters=None, loop=None) -> int:
         _succeeded_lock = _tick_threading.Lock()
         _succeeded_ids_set: set = set()
 
+        def _record_success(job_id: str) -> None:
+            with _succeeded_lock:
+                _succeeded_ids_set.add(job_id)
+
         def _process_job(job: dict) -> bool:
-            """Run one due job end-to-end: execute, save, deliver, mark."""
-            try:
-                success, output, final_response, error = run_job(job)
-
-                output_file = save_job_output(job["id"], output)
-                if verbose:
-                    logger.info("Output saved to: %s", output_file)
-
-                # Deliver the final response to the origin/target chat.
-                # If the agent responded with [SILENT], skip delivery (but
-                # output is already saved above).  Failed jobs always deliver.
-                deliver_content = final_response if success else f"⚠️ Cron job '{job.get('name', job['id'])}' failed:\n{error}"
-                # Treat whitespace-only final responses the same as empty
-                # responses: do not deliver a blank message, and let the
-                # empty-response guard below mark the run as a soft failure.
-                should_deliver = bool(deliver_content.strip())
-                if should_deliver and success and SILENT_MARKER in deliver_content.strip().upper():
-                    logger.info("Job '%s': agent returned %s — skipping delivery", job["id"], SILENT_MARKER)
-                    should_deliver = False
-
-                delivery_error = None
-                if should_deliver:
-                    try:
-                        delivery_error = _deliver_result(job, deliver_content, adapters=adapters, loop=loop)
-                    except Exception as de:
-                        delivery_error = str(de)
-                        logger.error("Delivery failed for job %s: %s", job["id"], de)
-
-                # Treat empty final_response as a soft failure so last_status
-                # is not "ok" — the agent ran but produced nothing useful.
-                # (issue #8585)
-                if success and not final_response.strip():
-                    success = False
-                    error = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
-
-                mark_job_run(job["id"], success, error, delivery_error=delivery_error)
-                if success:
-                    with _succeeded_lock:
-                        _succeeded_ids_set.add(job["id"])
-                else:
-                    _maybe_trigger_investigation(
-                        job, error or "", output, adapters=adapters, loop=loop
-                    )
-                return True
-
-            except Exception as e:
-                logger.error("Error processing job %s: %s", job['id'], e)
-                mark_job_run(job["id"], False, str(e))
-                _maybe_trigger_investigation(
-                    job, str(e), "", adapters=adapters, loop=loop
-                )
-                return False
+            """Run one due job end-to-end. Thin wrapper around the shared
+            module-level ``run_one_job`` so ``tick`` and external providers
+            (Chronos ``fire_due``) use the identical execute→save→deliver→mark
+            body. The ``on_success`` hook feeds the recovered-job set that
+            drives post-tick auto-archive."""
+            return run_one_job(
+                job,
+                adapters=adapters,
+                loop=loop,
+                verbose=verbose,
+                on_success=_record_success,
+            )
 
         # Partition due jobs: jobs with a per-job workdir and/or profile touch
         # process-global runtime state inside run_job. Workdir jobs temporarily
@@ -3691,26 +3995,7 @@ def tick(verbose: bool = True, adapters=None, loop=None) -> int:
         # the scheduler, failures included).
         with _succeeded_lock:
             _succeeded_ids = list(_succeeded_ids_set)
-        if _succeeded_ids:
-            try:
-                from cron.investigations import (
-                    auto_archive_recovered_jobs,
-                    load_investigations as _load_invs,
-                )
-                # Snapshot the in-flight investigations BEFORE archiving: those
-                # are the ones transitioning to archived/job_recovered in this
-                # tick, whose dedicated forum thread should get a closing note
-                # (otherwise the "investigation ouverte" placeholder dangles).
-                _recovered_inv_ids = [
-                    _i["id"] for _i in _load_invs()
-                    if _i.get("job_id") in _succeeded_ids_set
-                    and _i.get("status") == "investigating"
-                ]
-                auto_archive_recovered_jobs(_succeeded_ids)
-                for _rid in _recovered_inv_ids:
-                    _post_investigation_recovery_note(_rid)
-            except Exception as _ae:
-                logger.debug("auto_archive_recovered_jobs failed (non-fatal): %s", _ae)
+        _archive_recovered_jobs(_succeeded_ids)
 
         return sum(_results)
     finally:

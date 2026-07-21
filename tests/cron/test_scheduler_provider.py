@@ -366,6 +366,30 @@ def test_fire_due_lost_claim_does_not_run(monkeypatch):
     assert ran == []
 
 
+def test_fire_due_lost_claim_does_not_run_even_when_job_exists(monkeypatch):
+    """The CAS claim ALONE must gate execution.
+
+    The test above leaves ``get_job`` unpatched, so a ``fire_due`` that ignored
+    the claim result would still bail out on the real store's ``None`` and the
+    assertions would pass regardless — the claim is not actually isolated there.
+    Here the job is present, so the ONLY thing that can stop the run is an
+    honored claim. This is what makes at-most-once across machines real: two
+    nodes fired for the same due job both find it in the store, and only the
+    claim winner may execute.
+    """
+    import cron.jobs as jobs
+    import cron.scheduler as sched
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    ran = []
+    monkeypatch.setattr(jobs, "claim_job_for_fire", lambda jid: False, raising=False)
+    monkeypatch.setattr(jobs, "get_job", lambda jid: {"id": jid, "name": "t"})
+    monkeypatch.setattr(sched, "run_one_job", lambda job, **kw: ran.append(job["id"]) or True)
+
+    assert InProcessCronScheduler().fire_due("j1") is False
+    assert ran == []
+
+
 def test_fire_due_missing_job_does_not_run(monkeypatch):
     """If the job vanished between arm and fire (e.g. repeat-N exhausted),
     fire_due returns False without running."""

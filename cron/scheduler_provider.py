@@ -102,7 +102,11 @@ class CronScheduler(ABC):
         job = get_job(job_id)
         if job is None:
             return False  # job removed (e.g. repeat-N exhausted) between arm and fire
-        return run_one_job(job, adapters=adapters, loop=loop)
+        # A scheduled fire closes the job's open investigation on recovery,
+        # exactly as the built-in ticker does. (A manual run via
+        # tools/cronjob_tools omits this, so inspecting a job by hand never
+        # silently archives an incident.)
+        return run_one_job(job, adapters=adapters, loop=loop, archive_recovery=True)
 
     def reconcile(self) -> None:
         """Converge the external registry toward jobs.json (the desired state):
